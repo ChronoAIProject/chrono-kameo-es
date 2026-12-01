@@ -21,13 +21,70 @@ impl<E: std::fmt::Debug> std::fmt::Display for CommandError<E> {
 }
 impl<E: std::fmt::Debug> std::error::Error for CommandError<E> {}
 
-pub struct Entity<A> {
+use crate::write_behind::{Local, Writer};
+use std::num::NonZeroUsize;
+
+/// One locally serialized state machine. Choose the acknowledgement policy at construction.
+pub struct Entity<A>(Mode<A>);
+
+enum Mode<A> {
+    Memory(Local<A>),
+    WriteBehind(Local<A>, Writer),
+    Durable(Durable<A>),
+}
+
+impl<A: Aggregate + Send + Sync + 'static> Entity<A>
+where
+    A::Event: Send,
+{
+    pub fn memory() -> Self {
+        Self(Mode::Memory(Local::new(Versioned::default())))
+    }
+
+    pub async fn write_behind(
+        journal: Journal,
+        capacity: NonZeroUsize,
+        prune: bool,
+    ) -> StoreResult<Self> {
+        let (current, _) = journal.restore::<A>().await?;
+        let (activity, receiver) = watch::channel(());
+        let writer = Writer::start(journal.clone(), current.revision, capacity, activity)?;
+        tokio::spawn(checkpoint_when_idle::<A>(journal, prune, receiver));
+        Ok(Self(Mode::WriteBehind(Local::new(current), writer)))
+    }
+
+    /// Persist before applying the event. Safe for multiple owners of the same stream.
+    pub fn open(journal: Journal, prune: bool) -> Self {
+        Self(Mode::Durable(Durable::open(journal, prune)))
+    }
+
+    pub async fn execute<E>(
+        &mut self,
+        decide: impl Fn(&A) -> Result<A::Event, E>,
+    ) -> Result<i64, CommandError<E>> {
+        match &mut self.0 {
+            Mode::Memory(local) => local.execute(None, decide),
+            Mode::WriteBehind(local, writer) => local.execute(Some(writer), decide),
+            Mode::Durable(entity) => entity.execute(decide).await,
+        }
+    }
+
+    /// Wait for all writes already acknowledged by this handle. Memory mode has no writes to drain.
+    pub async fn flush(&self) -> StoreResult<()> {
+        if let Mode::WriteBehind(local, writer) = &self.0 {
+            writer.flush(local.revision()).await?;
+        }
+        Ok(())
+    }
+}
+
+struct Durable<A> {
     journal: Journal,
     current: Option<Versioned<A>>,
     activity: watch::Sender<()>,
 }
 
-impl<A> Entity<A>
+impl<A> Durable<A>
 where
     A: Aggregate + Send + Sync + 'static,
     A::Event: Send,

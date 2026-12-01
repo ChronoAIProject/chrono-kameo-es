@@ -1,6 +1,6 @@
 //! Run with MONGODB_URI set. Commands and searchable fields are explicit application code.
 use chrono_kameo_es::{
-    projection::MongoProjection, Aggregate, CommandError, Entity, Journal, StoreResult,
+    projection::MongoProjection, providers, Aggregate, CommandError, Entity, Journal, StoreResult,
 };
 use kameo::{
     actor::{ActorRef, Spawn},
@@ -50,27 +50,58 @@ impl Message<Ship> for OrderActor {
     }
 }
 
+struct Flush;
+impl Message<Flush> for OrderActor {
+    type Reply = Result<(), String>;
+    async fn handle(&mut self, _: Flush, _: &mut Context<Self, Self::Reply>) -> Self::Reply {
+        self.0.flush().await.map_err(|e| e.to_string())
+    }
+}
+
+async fn stores(id: &str) -> StoreResult<(mongodb::Database, Journal)> {
+    let client = Client::with_uri_str(std::env::var("MONGODB_URI")?).await?;
+    let db = client
+        .default_database()
+        .ok_or("include a database in MONGODB_URI")?;
+    let journal = Journal(providers(
+        &db,
+        &format!("order/{id}"),
+        &std::env::vars().collect(),
+    )?);
+    Ok((db, journal))
+}
+
 #[tokio::main]
 async fn main() -> StoreResult<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let [operation, id] = args.as_slice() else {
         return Err("usage: order ship|project ORDER_ID".into());
     };
-    let client = Client::with_uri_str(std::env::var("MONGODB_URI")?).await?;
-    let db = client
-        .default_database()
-        .ok_or("include a database in MONGODB_URI")?;
-    let journal = Journal::mongo(&db, &format!("order/{id}"))?;
     match operation.as_str() {
         "ship" => {
-            let actor: ActorRef<OrderActor> =
-                OrderActor::spawn(OrderActor(Entity::open(journal, false)));
+            let mode = std::env::var("ORDER_WRITE_MODE").unwrap_or_else(|_| "durable".into());
+            let entity = match mode.as_str() {
+                "memory" => Entity::memory(),
+                "write_behind" => {
+                    Entity::write_behind(
+                        stores(id).await?.1,
+                        std::num::NonZeroUsize::new(128).unwrap(),
+                        false,
+                    )
+                    .await?
+                }
+                "durable" => Entity::open(stores(id).await?.1, false),
+                _ => return Err("choose memory, write_behind or durable".into()),
+            };
+            let actor: ActorRef<OrderActor> = OrderActor::spawn(OrderActor(entity));
             println!(
-                "Committed revision {}",
+                "Accepted revision {}",
                 actor.ask(Ship).await.map_err(|e| e.to_string())?
             );
+            actor.ask(Flush).await.map_err(|e| e.to_string())?;
         }
         "project" => {
+            let (db, journal) = stores(id).await?;
             let target = MongoProjection(db.collection("orderSummary"));
             target
                 .0

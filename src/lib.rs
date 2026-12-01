@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::{error::Error, sync::Arc};
 
 mod entity;
+mod write_behind;
 pub use entity::{CommandError, Entity, IDLE};
 mod journal;
 mod providers;
@@ -49,3 +50,6 @@ pub struct Stores {
     pub events: Arc<dyn EventStore>,
     pub states: Arc<dyn StateStore>,
 }
+
+#[cfg(test)]
+mod modes_tests;
