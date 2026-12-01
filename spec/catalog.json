@@ -1,6 +1,6 @@
 {
   "schema": 2,
-  "repository": "chrono-harness/chrono-harness-template",
+  "repository": "ChronoAIProject/chrono-kameo-es",
   "requirements": [
     {
       "id": "template/install-new-template-host",
@@ -16,6 +16,16 @@
       ],
       "evidence": [
         "https://github.com/chrono-harness/chrono-harness-template/issues/65"
+      ]
+    },
+    {
+      "id": "chrono-kameo-es/persistence-and-read-models",
+      "title": "Use durable events and indexed projections from Rust",
+      "behavior": "Applications choose direct MongoDB CRUD or an explicit Kameo command handler. Actors use versioned events, optional snapshot cleanup and independent read models.",
+      "acceptance": [
+        "MongoDB and Redis Streams implement the same append, recovery and pruning contracts. MongoDB holds snapshots.",
+        "The MongoDB and Elasticsearch projection stores preserve newer document versions when writes are retried or reordered.",
+        "The order example and template ReplayGuard consume the crate through Cargo."
       ]
     }
   ],
