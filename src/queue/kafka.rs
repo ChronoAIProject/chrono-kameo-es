@@ -1,6 +1,7 @@
 use super::*;
 use rdkafka::{
     consumer::{CommitMode, Consumer, StreamConsumer},
+    error::RDKafkaErrorCode,
     producer::{FutureProducer, FutureRecord},
     ClientConfig, Message, Offset, TopicPartitionList,
 };
@@ -52,12 +53,8 @@ impl KafkaQueue {
             let mut list = TopicPartitionList::new();
             list.add_partition(&name, partition);
             let (low, high) = read.fetch_watermarks(&name, partition, TIMEOUT)?;
-            let committed = read.committed_offsets(list, TIMEOUT)?;
-            let entry = committed
-                .find_partition(&name, partition)
-                .ok_or("Kafka partition missing")?;
-            entry.error()?;
-            let offset = match entry.offset() {
+            let position = committed_offset(&read, &list, &name, partition)?;
+            let offset = match position {
                 Offset::Offset(n) if n >= low && n <= high => n,
                 Offset::Invalid if low == 0 => 0,
                 _ => return Err("Kafka queue offset outside retained history".into()),
@@ -81,6 +78,46 @@ impl KafkaQueue {
         })
     }
 }
+// A new group coordinator may still be loading the offsets partition. Only
+// retry this read, and keep every attempt inside the initial lookup deadline.
+fn committed_offset(
+    consumer: &StreamConsumer,
+    list: &TopicPartitionList,
+    topic: &str,
+    partition: i32,
+) -> StoreResult<Offset> {
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    let mut backoff = Duration::from_millis(100);
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let result = consumer
+            .committed_offsets(list.clone(), remaining)
+            .and_then(|offsets| {
+                let entry = offsets.find_partition(topic, partition).ok_or(
+                    rdkafka::error::KafkaError::MetadataFetch(RDKafkaErrorCode::UnknownPartition),
+                )?;
+                entry.error()?;
+                Ok(entry.offset())
+            });
+        match result {
+            Err(err)
+                if matches!(
+                    err.rdkafka_error_code(),
+                    Some(
+                        RDKafkaErrorCode::NotCoordinator
+                            | RDKafkaErrorCode::CoordinatorNotAvailable
+                            | RDKafkaErrorCode::CoordinatorLoadInProgress
+                    )
+                ) && deadline.saturating_duration_since(std::time::Instant::now()) > backoff =>
+            {
+                std::thread::sleep(backoff);
+                backoff = (backoff * 2).min(Duration::from_secs(1));
+            }
+            result => return Ok(result?),
+        }
+    }
+}
+
 #[async_trait]
 impl WriteQueue for KafkaQueue {
     async fn enqueue(&self, record: Record) -> StoreResult<()> {
