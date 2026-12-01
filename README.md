@@ -2,19 +2,31 @@
 
 这是一个可用 Cargo 引用的 Rust 库，附带显式编写的 Kameo 订单示例。业务给出命令、事件和状态转换。库负责按预期版本持久化事件、处理竞争写入、恢复状态、保存快照，以及把状态投影到可查询的文档。
 
-| 业务需要 | 起点 | 流量增长时 |
-| --- | --- | --- |
-| 讨论列表、评论、权限记录，只关心当前值 | Axum + MongoDB 的条件更新。按筛选和排序建立复合索引 | 在负载均衡后增加无状态 API 副本，用执行计划检查索引和扫描量 |
-| 订单状态转换、一次性断言，需要按实体顺序处理命令和重放 | 为每个业务一致性边界选择稳定的流 ID，显式编写 Kameo 命令处理器 | 不同订单或租户的流能并行处理。同一条流的写入仍需串行，多副本通过版本检查协调 |
-| 根据状态和时间筛选、排序、分页，读侧可以稍晚更新 | 从事件状态生成 MongoDB 投影，建立与查询相符的复合索引 | 读请求直接访问投影，可以独立增加 API 和投影消费者 |
-| 分词搜索、相关性排序、聚合或多维检索 | 选择 Elasticsearch 投影，为字段声明合适的 mapping | 单独扩展搜索和索引消费者。用投影延迟、积压量和集群资源选择扩容阈值 |
+## 写入、索引与扩容选型表
+
+先选**哪一步完成后可以向调用方返回成功**，再选事件存放位置和读侧索引。每行是一套可直接采用的组合。
+
+| 业务场景 | 写入路径 | 成功时刻 | 崩溃恢复与一致性 | 查询路径 | 扩容单位 |
+| --- | --- | --- | --- | --- | --- |
+| 评论、账户设置、普通表单 | 直接条件更新 MongoDB | 数据库确认写入 | 按文档原子更新，按配置的写关注恢复 | MongoDB 复合索引 | 无状态 API 副本 |
+| 临时房间、单局辅助状态 | `Entity::memory()` | 内存状态更新完成 | 重启清空；同一实体由单个进程处理 | actor 内存 | 按房间或会话分配所有者 |
+| 可重建的活动计数、进度提示 | `Entity::write_behind` + MongoDB | 内存已更新，事件已进入有界队列 | 崩溃可丢未确认后缀，`flush()` 等待本实例已接收的写入 | 当前所有者读内存，其他服务读已持久化版本 | 按实体分配单写者 |
+| 高频且容许少量丢失的状态 | `Entity::write_behind` + Redis Streams | 内存和队列接收完成 | 后台顺序追加并等待 AOF 刷盘；队列满会拒绝本次命令 | 内存或从已落盘事件生成的投影 | 按流分片，同时监测队列容量 |
+| 订单状态、一次性断言 | `Entity::open` + MongoDB | 预期版本追加已持久化，内存已更新 | 跨副本版本竞争时重新求值，可从快照与尾部恢复 | 权威状态或 MongoDB 索引 | 独立订单、租户或服务流 |
+| 有顺序要求且选用 Redis 日志 | `Entity::open` + Redis Streams | 预期版本追加并取得配置的刷盘确认，内存已更新 | 快照存 MongoDB；故障切换要提升含已确认写入的副本 | 权威状态或独立读模型 | 多流并行，同一流保持有序 |
+| 可延迟的筛选、排序、分页 | 任一持久化事件组合 + `MongoProjection` | 写侧按所选模式确认，投影稍后可见 | 按版本更新查询文档，任务可重试和重建 | MongoDB 复合索引 | 独立读服务与投影消费者 |
+| 分词、相关性排序、多维聚合 | 任一持久化事件组合 + `ElasticsearchProjection` | 写侧按所选模式确认，索引刷新后可搜索 | 外部版本阻止迟到任务覆盖新文档 | Elasticsearch 索引 | 搜索节点、索引分片和投影消费者 |
+
+三种 actor 模式共用 `execute` 和同一份业务决策代码。纯内存避免存储往返。异步写回把存储延迟移出应答路径，队列容量上限之外还有一条正在写入的事件。持久化优先增加确认等待，换来确定的顺序、恢复和多写者协调。事件溯源还有编码、存储、快照和重放成本。实际吞吐和尾延迟要用业务负载测量。
+
+切换已有实体时，先停接新命令，再让旧写者成功 `flush()` 后交接所有权。同一持久化流可在同步和异步确认之间切换。纯内存状态随实例结束而消失。异步写入结果未知或版本冲突时，该实例停止接收命令，重新打开后以可恢复状态为准。
 
 ## 执行一条命令
 
 在业务项目中运行以下命令安装 Git 发行版。Cargo.lock 固定实际采用的提交。
 
 ```sh
-cargo add chrono-kameo-es --git https://github.com/ChronoAIProject/chrono-kameo-es --tag v0.1.0
+cargo add chrono-kameo-es --git https://github.com/ChronoAIProject/chrono-kameo-es --tag v0.2.0
 ```
 
 ```rust,ignore
@@ -29,7 +41,9 @@ let revision = order.execute(|state| {
 
 ```sh
 export MONGODB_URI=mongodb://127.0.0.1:27017/orders_demo
-cargo run --locked --example order -- ship 42
+ORDER_WRITE_MODE=memory cargo run --locked --example order -- ship scratch
+ORDER_WRITE_MODE=write_behind cargo run --locked --example order -- ship buffered-42
+ORDER_WRITE_MODE=durable cargo run --locked --example order -- ship 42
 cargo run --locked --example order -- project 42
 ```
 
