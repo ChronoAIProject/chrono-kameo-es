@@ -94,8 +94,16 @@ impl Journal {
     }
 
     pub async fn checkpoint<A: Aggregate>(&self, prune: bool) -> StoreResult<bool> {
+        self.checkpoint_through::<A>(prune, i64::MAX).await
+    }
+
+    pub(crate) async fn checkpoint_through<A: Aggregate>(
+        &self,
+        prune: bool,
+        acknowledged: i64,
+    ) -> StoreResult<bool> {
         let (current, previous) = self.restore::<A>().await?;
-        if current.revision == 0 {
+        if current.revision == 0 || current.revision > acknowledged {
             return Ok(false);
         }
         if current.revision > previous {

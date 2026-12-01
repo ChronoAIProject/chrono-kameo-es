@@ -46,10 +46,22 @@ where
         capacity: NonZeroUsize,
         prune: bool,
     ) -> StoreResult<Self> {
-        let (current, _) = journal.restore::<A>().await?;
-        let (activity, receiver) = watch::channel(());
-        let writer = Writer::start(journal.clone(), current.revision, capacity, activity)?;
-        tokio::spawn(checkpoint_when_idle::<A>(journal, prune, receiver));
+        Self::write_behind_with_queue(
+            journal,
+            capacity,
+            prune,
+            std::sync::Arc::new(crate::queue::MemoryQueue::for_writer(capacity)),
+        )
+        .await
+    }
+
+    pub async fn write_behind_with_queue(
+        journal: Journal,
+        capacity: NonZeroUsize,
+        prune: bool,
+        queue: std::sync::Arc<dyn crate::queue::WriteQueue>,
+    ) -> StoreResult<Self> {
+        let (current, writer) = Writer::open::<A>(journal, capacity, prune, queue).await?;
         Ok(Self(Mode::WriteBehind(Local::new(current), writer)))
     }
 
@@ -63,8 +75,8 @@ where
         decide: impl Fn(&A) -> Result<A::Event, E>,
     ) -> Result<i64, CommandError<E>> {
         match &mut self.0 {
-            Mode::Memory(local) => local.execute(None, decide),
-            Mode::WriteBehind(local, writer) => local.execute(Some(writer), decide),
+            Mode::Memory(local) => local.execute(None, decide).await,
+            Mode::WriteBehind(local, writer) => local.execute(Some(writer), decide).await,
             Mode::Durable(entity) => entity.execute(decide).await,
         }
     }
@@ -72,7 +84,7 @@ where
     /// Wait for all writes already acknowledged by this handle. Memory mode has no writes to drain.
     pub async fn flush(&self) -> StoreResult<()> {
         if let Mode::WriteBehind(local, writer) = &self.0 {
-            writer.flush(local.revision()).await?;
+            writer.flush(local.revision()?).await?;
         }
         Ok(())
     }

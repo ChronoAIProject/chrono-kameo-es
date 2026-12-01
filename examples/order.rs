@@ -1,6 +1,7 @@
 //! Run with MONGODB_URI set. Commands and searchable fields are explicit application code.
 use chrono_kameo_es::{
-    projection::MongoProjection, providers, Aggregate, CommandError, Entity, Journal, StoreResult,
+    projection::MongoProjection, providers, queue, Aggregate, CommandError, Entity, Journal,
+    StoreResult,
 };
 use kameo::{
     actor::{ActorRef, Spawn},
@@ -83,12 +84,12 @@ async fn main() -> StoreResult<()> {
             let entity = match mode.as_str() {
                 "memory" => Entity::memory(),
                 "write_behind" => {
-                    Entity::write_behind(
-                        stores(id).await?.1,
-                        std::num::NonZeroUsize::new(128).unwrap(),
-                        false,
-                    )
-                    .await?
+                    let (db, journal) = stores(id).await?;
+                    let capacity = std::num::NonZeroUsize::new(128).unwrap();
+                    let stream = format!("{}/order/{id}", db.name());
+                    let queue =
+                        queue::provider(&stream, capacity, &std::env::vars().collect()).await?;
+                    Entity::write_behind_with_queue(journal, capacity, false, queue).await?
                 }
                 "durable" => Entity::open(stores(id).await?.1, false),
                 _ => return Err("choose memory, write_behind or durable".into()),

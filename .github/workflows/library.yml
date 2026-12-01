@@ -10,6 +10,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     services:
+      kafka:
+        image: apache/kafka:3.9.1
+        ports: [9092:9092]
+        options: --health-cmd "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list" --health-interval 10s --health-timeout 8s --health-retries 15
       mongodb:
         image: mongo:7.0.34
         ports: [27017/tcp]
@@ -39,6 +43,7 @@ jobs:
           cargo clippy --all-targets --all-features --locked -- -D warnings
           cargo test --all-features --locked -- --include-ignored
         env:
+          TEST_KAFKA_BROKERS: localhost:9092
           TEST_MONGODB_URI: mongodb://127.0.0.1:${{ job.services.mongodb.ports['27017'] }}/
           TEST_REDIS_URL: redis://127.0.0.1:${{ job.services.redis.ports['6379'] }}/
           TEST_ELASTICSEARCH_URL: http://127.0.0.1:${{ job.services.elastic.ports['9200'] }}

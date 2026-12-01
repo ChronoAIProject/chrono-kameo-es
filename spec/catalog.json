@@ -26,7 +26,8 @@
         "MongoDB and Redis Streams implement the same append, recovery and pruning contracts. MongoDB holds snapshots.",
         "The MongoDB and Elasticsearch projection stores preserve newer document versions when writes are retried or reordered.",
         "The order example and template ReplayGuard consume the crate through Cargo.",
-        "One command API supports volatile memory, bounded ordered write-behind with explicit flush, and durable-first writes. The selection guide compares acknowledgement, loss, query and scaling contracts."
+        "One command API supports volatile memory, bounded ordered write-behind with explicit flush, and durable-first writes. The selection guide compares acknowledgement, loss, query and scaling contracts.",
+        "A bounded memory queue is the default for write-behind. Redis Streams and Kafka can independently queue pending events, resume before new commands, and confirm consumption after a durable journal write."
       ]
     }
   ],

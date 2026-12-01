@@ -3,47 +3,67 @@ use crate::{Aggregate, Journal, Record, StoreResult, Versioned};
 use std::num::NonZeroUsize;
 use tokio::sync::{mpsc, watch};
 
+use crate::queue::{Delivery, WriteQueue};
+use std::sync::Arc;
+
 pub(crate) struct Writer {
-    tx: mpsc::Sender<Record>,
+    queue: Arc<dyn WriteQueue>,
+    tx: mpsc::Sender<()>,
     progress: watch::Receiver<Result<i64, String>>,
 }
 
 impl Writer {
-    pub(crate) fn start(
+    pub(crate) async fn open<A: Aggregate + Send + Sync + 'static>(
         journal: Journal,
-        revision: i64,
         capacity: NonZeroUsize,
-        activity: watch::Sender<()>,
-    ) -> StoreResult<Self> {
+        prune: bool,
+        queue: Arc<dyn WriteQueue>,
+    ) -> StoreResult<(Versioned<A>, Self)>
+    where
+        A::Event: Send,
+    {
         if capacity.get() > tokio::sync::Semaphore::MAX_PERMITS {
             return Err("write queue too large".into());
         }
-        let (tx, mut rx) = mpsc::channel::<Record>(capacity.get());
-        let (status, progress) = watch::channel(Ok(revision));
-        tokio::spawn(async move {
-            while let Some(record) = rx.recv().await {
-                let result = journal
-                    .0
-                    .events
-                    .append(record.revision - 1, &record.payload)
-                    .await;
-                let error = match result {
-                    Ok(true) => {
-                        let _ = status.send_replace(Ok(record.revision));
-                        activity.send_replace(());
-                        continue;
-                    }
-                    Ok(false) => "write-behind stream has a competing writer".to_owned(),
-                    Err(error) => format!("write-behind append was not confirmed: {error}"),
-                };
-                let _ = status.send_replace(Err(error));
-                break;
+        let (mut current, _) = journal.restore::<A>().await?;
+        // Recover both sides of the append/ack crash boundary before admitting commands.
+        while let Some(delivery) = queue.receive().await? {
+            let r = &delivery.record;
+            if r.revision <= 0 {
+                return Err("invalid queued revision".into());
             }
-        });
-        Ok(Self { tx, progress })
+            if r.revision <= current.revision {
+                if !journal.0.events.confirmed(r).await? {
+                    return Err("redelivery does not match a confirmed event".into());
+                }
+            } else {
+                let event = serde_json::from_str(&r.payload)?;
+                append(&journal, current.revision, &delivery).await?;
+                current.state.apply(event)?;
+                current.revision = r.revision;
+            }
+            queue.acknowledge(&delivery).await?;
+        }
+        let (tx, rx) = mpsc::channel(capacity.get());
+        let (status, progress) = watch::channel(Ok(current.revision));
+        tokio::spawn(run::<A>(
+            journal,
+            queue.clone(),
+            current.revision,
+            rx,
+            status,
+            prune,
+        ));
+        Ok((
+            current,
+            Self {
+                queue,
+                tx,
+                progress,
+            },
+        ))
     }
-
-    pub(crate) fn reserve(&self) -> StoreResult<mpsc::Permit<'_, Record>> {
+    pub(crate) fn reserve(&self) -> StoreResult<mpsc::Permit<'_, ()>> {
         if let Err(reason) = &*self.progress.borrow() {
             return Err(reason.clone().into());
         }
@@ -52,7 +72,6 @@ impl Writer {
             mpsc::error::TrySendError::Closed(_) => "write-behind writer stopped",
         })?)
     }
-
     pub(crate) async fn flush(&self, through: i64) -> StoreResult<()> {
         let mut reader = self.progress.clone();
         loop {
@@ -65,6 +84,71 @@ impl Writer {
                 .changed()
                 .await
                 .map_err(|_| "write-behind writer stopped")?;
+        }
+    }
+}
+
+async fn append(journal: &Journal, expected: i64, delivery: &Delivery) -> StoreResult<()> {
+    let record = &delivery.record;
+    if expected.checked_add(1) != Some(record.revision) {
+        return Err("queued event revision gap".into());
+    }
+    if !journal.0.events.append(expected, &record.payload).await? {
+        return Err("write-behind stream has a competing writer".into());
+    }
+    Ok(())
+}
+
+async fn run<A: Aggregate + Send + Sync>(
+    journal: Journal,
+    queue: Arc<dyn WriteQueue>,
+    mut revision: i64,
+    mut rx: mpsc::Receiver<()>,
+    status: watch::Sender<Result<i64, String>>,
+    prune: bool,
+) {
+    let mut idle = Some(crate::IDLE);
+    loop {
+        let ticket = if let Some(delay) = idle {
+            match tokio::time::timeout(delay, rx.recv()).await {
+                Ok(ticket) => ticket,
+                Err(_) => {
+                    idle = match journal.checkpoint_through::<A>(prune, revision).await {
+                        Ok(true) => Some(crate::IDLE),
+                        Ok(false) => None,
+                        Err(_) => Some(std::time::Duration::from_secs(30)),
+                    };
+                    continue;
+                }
+            }
+        } else {
+            rx.recv().await
+        };
+        if ticket.is_none() {
+            return;
+        }
+        // This worker serializes consumption acknowledgement with pruning. A
+        // failed ack leaves the exact event available to verify on reopening.
+        let result: StoreResult<i64> = async {
+            let delivery = queue
+                .receive()
+                .await?
+                .ok_or("accepted queue record missing")?;
+            append(&journal, revision, &delivery).await?;
+            queue.acknowledge(&delivery).await?;
+            Ok(delivery.record.revision)
+        }
+        .await;
+        match result {
+            Ok(next) => {
+                revision = next;
+                let _ = status.send_replace(Ok(next));
+                idle = Some(crate::IDLE);
+            }
+            Err(err) => {
+                let _ = status.send_replace(Err(err.to_string()));
+                return;
+            }
         }
     }
 }
@@ -82,10 +166,13 @@ impl<A: Aggregate> Local<A> {
             poisoned: false,
         }
     }
-    pub(crate) fn revision(&self) -> i64 {
-        self.current.revision
+    pub(crate) fn revision(&self) -> StoreResult<i64> {
+        if self.poisoned {
+            return Err("local state requires reopening".into());
+        }
+        Ok(self.current.revision)
     }
-    pub(crate) fn execute<E>(
+    pub(crate) async fn execute<E>(
         &mut self,
         writer: Option<&Writer>,
         decide: impl Fn(&A) -> Result<A::Event, E>,
@@ -99,13 +186,14 @@ impl<A: Aggregate> Local<A> {
             .revision
             .checked_add(1)
             .ok_or_else(|| Unavailable("stream exhausted".into()))?;
-        let permit = writer
-            .map(Writer::reserve)
-            .transpose()
-            .map_err(Unavailable)?;
+        let slot = match writer {
+            Some(writer) => Some((&writer.queue, writer.reserve().map_err(Unavailable)?)),
+            None => None,
+        };
         let event = decide(&self.current.state).map_err(Rejected)?;
-        let pending = match permit {
-            Some(permit) => Some((
+        let pending = match slot {
+            Some((queue, permit)) => Some((
+                queue,
                 permit,
                 Record {
                     revision,
@@ -118,8 +206,13 @@ impl<A: Aggregate> Local<A> {
             self.poisoned = true;
             return Err(Unavailable(error));
         }
-        if let Some((permit, record)) = pending {
-            permit.send(record);
+        if let Some((queue, permit, record)) = pending {
+            // Cancellation or an ambiguous enqueue requires restoring the queue
+            // before another decision can observe this speculative state.
+            self.poisoned = true;
+            queue.enqueue(record).await.map_err(Unavailable)?;
+            permit.send(());
+            self.poisoned = false;
         }
         self.current.revision = revision;
         Ok(revision)
