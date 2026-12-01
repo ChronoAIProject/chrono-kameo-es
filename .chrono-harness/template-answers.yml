@@ -1,0 +1,42 @@
+_commit: v0.1.55
+_src_path: gh:chrono-harness/chrono-harness-copier
+dev_branch: ''
+features:
+- cache
+- ci
+- diagnostics
+- distribution
+- harness
+- host-bootstrap
+- host-release
+- inputs
+- instructions
+- judge-ci
+- judge-cost
+- judge-filemap
+- judge-mixed
+- judge-projects
+- registration
+- judge-routes
+- judge-workflow
+- pr
+- test-git
+- worktree
+- verus
+generate_check: false
+github_templates: true
+local_check_retention: false
+native_check_keep_seconds: 0
+manage_roadmap: true
+project_guide: ''
+publisher_workflow: Release
+release_plan: {}
+repository: ''
+required_check: check
+tool_install_channels: stable
+tool_versions: {}
+host_release_artifact: {"version": "0.1.15", "linux_sha256": "13cc8a4f0992f04c5f02da11933b433ad2772895cd161efc90b90be583bb32ac", "macos_sha256": "705cf0996404485bd53c6d9622f0903a010c3e555c58852b1949c48d5a43b21a"}
+install_resolver_artifact: {"version": "0.1.15", "linux_sha256": "13cc8a4f0992f04c5f02da11933b433ad2772895cd161efc90b90be583bb32ac", "macos_sha256": "705cf0996404485bd53c6d9622f0903a010c3e555c58852b1949c48d5a43b21a"}
+dependabot_auto_merge: true
+dependabot_updates:
+- {"package-ecosystem": "github-actions", "directory": "/", "schedule": {"interval": "daily"}, "groups": {"chrono-host-bootstrap": {"patterns": ["chrono-harness/chrono-harness-host-bootstrap"]}, "chrono-pr": {"patterns": ["chrono-harness/chrono-harness-pr"]}, "chrono-host-release": {"patterns": ["chrono-harness/chrono-harness-host-release"]}, "github-actions": {"patterns": ["*"]}}}

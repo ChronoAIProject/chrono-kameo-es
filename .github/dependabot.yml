@@ -1,0 +1,19 @@
+version: 2
+updates:
+  - directory: /
+    groups:
+      chrono-host-bootstrap:
+        patterns:
+        - chrono-harness/chrono-harness-host-bootstrap
+      chrono-pr:
+        patterns:
+        - chrono-harness/chrono-harness-pr
+      chrono-host-release:
+        patterns:
+        - chrono-harness/chrono-harness-host-release
+      github-actions:
+        patterns:
+        - '*'
+    package-ecosystem: github-actions
+    schedule:
+      interval: daily

@@ -1,0 +1,23 @@
+{
+  "schema": 2,
+  "repository": "chrono-harness/chrono-harness-template",
+  "requirements": [
+    {
+      "id": "template/install-new-template-host",
+      "title": "从绿色模板首次安装",
+      "behavior": "用户通过 GitHub 模板创建新仓并克隆，安装 mise 后即可从已生成的宿主配置完成首次安装。",
+      "acceptance": [
+        "在未安装 Python 的新检出执行登记的 harness-setup，可从工作树外的安装目录运行所选发行工具。",
+        "main 的首次安装和 CI 使用正式发布的 Chrono 组件，dev 使用组件开发线发布的预览版。"
+      ],
+      "requires": [
+        "main/component-ownership",
+        "distribution/verified-tool-install"
+      ],
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-template/issues/65"
+      ]
+    }
+  ],
+  "deliveries": []
+}

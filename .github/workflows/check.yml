@@ -1,0 +1,107 @@
+name: Harness setup
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  setup:
+    name: ${{ matrix.runner == 'ubuntu-24.04' && (github.event_name == 'pull_request' && 'check' || 'Push setup') || 'macOS setup' }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        runner: [ubuntu-24.04, macos-15]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78
+        with:
+          version: 2026.11.12
+          cache: false
+          install: false
+      - name: Install the fixed host bootstrap
+        id: host-bootstrap
+        uses: chrono-harness/chrono-harness-host-bootstrap@e9b3c998553a2095503a1a9d560fc40eeba578f2
+      - name: Install the remaining selected tools
+        run: sh .chrono-harness/install-tools.sh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          MISE_DISABLE_TOOLS: http:chrono-host-bootstrap,http:chrono-pr
+      - name: Install the fixed PR client
+        id: pr-client
+        uses: chrono-harness/chrono-harness-pr@d80d417621a6c0e92632bbb100b8ac112f70276b
+      - name: Register the verified Action binaries with mise
+        env:
+          BOOTSTRAP: ${{ steps.host-bootstrap.outputs.executable }}
+          BOOTSTRAP_PIN: ${{ steps.host-bootstrap.outputs.pin }}
+          PR_CLIENT: ${{ steps.pr-client.outputs.executable }}
+          PR_PIN: ${{ steps.pr-client.outputs.pin }}
+        shell: python
+        run: |
+          import json
+          import os
+          import subprocess
+          import tomllib
+          from pathlib import Path
+
+          selections = Path(".chrono-harness/state/tool-selection/versions.toml")
+          with selections.open("a") as output:
+              for binary, pin in (("BOOTSTRAP", "BOOTSTRAP_PIN"), ("PR_CLIENT", "PR_PIN")):
+                  tools = tomllib.loads(Path(os.environ[pin]).read_text())["tools"]
+                  for tool, entry in tools.items():
+                      version = entry["version"]
+                      subprocess.run(["mise", "link", "--force", f"{tool}@{version}",
+                                      Path(os.environ[binary]).parent], check=True)
+                      checksums = [entry["platforms"][p]["checksum"] for p in ("linux-x64", "macos-arm64")]
+                      print(f"{entry['bin']} = {json.dumps([version, *checksums])}", file=output)
+      - name: Prepare this checkout with the fixed host bootstrap
+        env:
+          BOOTSTRAP: ${{ steps.host-bootstrap.outputs.executable }}
+          BOOTSTRAP_PIN: ${{ steps.host-bootstrap.outputs.pin }}
+        run: |
+          case "$RUNNER_OS/$RUNNER_ARCH" in
+            Linux/X64) platform=linux-x64 ;;
+            macOS/ARM64) platform=macos-arm64 ;;
+            *) echo "Unsupported platform $RUNNER_OS/$RUNNER_ARCH" >&2; exit 2 ;;
+          esac
+          sh .chrono-harness/setup.sh "$platform" "$BOOTSTRAP" "$BOOTSTRAP_PIN"
+      - name: Verify the host selected by this checkout
+        env:
+          HOST_BRANCH: ${{ github.event.repository.default_branch }}
+          CHRONO_PR: ${{ steps.pr-client.outputs.executable }}
+        run: sh .chrono-harness/check-template-host.sh "$GITHUB_REPOSITORY" "$HOST_BRANCH" "$CHRONO_PR"
+      - name: Verify the component channel for this branch
+        if: github.repository == 'chrono-harness/chrono-harness-template' && contains(fromJSON('["main","dev"]'), github.base_ref || github.ref_name)
+        env:
+          TARGET_BRANCH: ${{ github.base_ref || github.ref_name }}
+          BOOTSTRAP_PIN: ${{ steps.host-bootstrap.outputs.pin }}
+          PR_PIN: ${{ steps.pr-client.outputs.pin }}
+        shell: python
+        run: |
+          import os
+          import re
+          import tomllib
+          from pathlib import Path
+
+          def read(path):
+              return tomllib.loads(Path(path).read_text())
+          selected = read(".chrono-harness/state/tool-selection/versions.toml")
+          versions = {name: value[0] for name, value in selected.items()}
+          for key in ("BOOTSTRAP_PIN", "PR_PIN"):
+              if path := os.environ.get(key):
+                  versions.update({name.removeprefix("http:"): entry["version"]
+                                   for name, entry in read(path)["tools"].items()})
+          fixed = {name.removeprefix("http:"): entry["version"]
+                   for name, entry in read(".config/mise/conf.d/chrono-harness.toml")["tools"].items()
+                   if name.startswith("http:chrono-")}
+          if versions.keys() != fixed.keys():
+              raise SystemExit(f"Installed tools differ from the checkout: {versions.keys() ^ fixed.keys()}")
+          version_pattern = r"[0-9]+\.[0-9]+\.[0-9]+"
+          if os.environ["TARGET_BRANCH"] == "dev":
+              version_pattern += r"-[0-9A-Za-z.-]+"
+          for name in sorted(versions):
+              if not all(re.fullmatch(version_pattern, v) for v in (fixed[name], versions[name])):
+                  raise SystemExit(f"{name}: unexpected versions {fixed[name]}, {versions[name]}")
+              print(name, versions[name])
+      - name: Prove and compare the first-setup policy
+        if: github.repository == 'chrono-harness/chrono-harness-template' && runner.os == 'Linux'
+        run: sh .chrono-harness/verification/check.sh
