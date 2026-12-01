@@ -1,0 +1,5 @@
+/target/
+/.chrono-harness/state/
+/.chrono-harness/pr.json
+/.chrono-harness/pr-reminders.sqlite3
+/.config/mise/conf.d/chrono-installed.toml

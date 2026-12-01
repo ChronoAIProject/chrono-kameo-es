@@ -1,6 +1,6 @@
 _commit: v0.1.55
 _src_path: gh:chrono-harness/chrono-harness-copier
-dev_branch: ''
+dev_branch: "main"
 features:
 - cache
 - ci
@@ -31,7 +31,7 @@ manage_roadmap: true
 project_guide: ''
 publisher_workflow: Release
 release_plan: {}
-repository: ''
+repository: "ChronoAIProject/chrono-kameo-es"
 required_check: check
 tool_install_channels: stable
 tool_versions: {}

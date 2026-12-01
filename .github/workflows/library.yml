@@ -1,0 +1,44 @@
+name: Rust library
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  contract:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    services:
+      mongodb:
+        image: mongo:7.0.34
+        ports: [27017/tcp]
+        options: --health-cmd "mongosh --quiet --eval 'db.adminCommand({ping:1}).ok'" --health-interval 5s --health-retries 20
+      redis:
+        image: redis:8.6.2-alpine
+        ports: [6379/tcp]
+        options: --health-cmd "redis-cli ping" --health-interval 5s --health-retries 20
+      elastic:
+        image: docker.elastic.co/elasticsearch/elasticsearch:8.17.4
+        ports: [9200/tcp]
+        env:
+          discovery.type: single-node
+          xpack.security.enabled: "false"
+          ES_JAVA_OPTS: -Xms512m -Xmx512m
+        options: --health-cmd "curl -fsS http://localhost:9200/_cluster/health" --health-interval 5s --health-retries 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: 1.97.0
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      - run: docker exec "${{ job.services.redis.id }}" redis-cli CONFIG SET appendonly yes appendfsync always
+      - run: |
+          cargo fmt --check
+          cargo clippy --all-targets --all-features --locked -- -D warnings
+          cargo test --all-features --locked -- --include-ignored
+        env:
+          TEST_MONGODB_URI: mongodb://127.0.0.1:${{ job.services.mongodb.ports['27017'] }}/
+          TEST_REDIS_URL: redis://127.0.0.1:${{ job.services.redis.ports['6379'] }}/
+          TEST_ELASTICSEARCH_URL: http://127.0.0.1:${{ job.services.elastic.ports['9200'] }}
