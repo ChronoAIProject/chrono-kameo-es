@@ -106,6 +106,33 @@ impl EventStore for RedisEventStore {
             })
             .collect()
     }
+    async fn confirmed(&self, record: &Record) -> StoreResult<bool> {
+        // A reader on a fresh connection cannot WAITAOF a previous connection's
+        // write directly. Fence the exact observed value with a subsequent write.
+        let script = r#"
+local row = redis.call('XRANGE',KEYS[1],ARGV[1],ARGV[1])
+if #row ~= 1 or row[1][2][1] ~= 'payload' or row[1][2][2] ~= ARGV[2] then return 0 end
+redis.call('SET',KEYS[2],'1','PX',60000)
+return 1"#;
+        let (same, (local, replicas)): (bool, (u32, u32)) = ::redis::pipe()
+            .cmd("EVAL")
+            .arg(script)
+            .arg(2)
+            .arg(&self.key)
+            .arg(format!("chrono:confirm:{}", self.key))
+            .arg(format!("{}-0", record.revision))
+            .arg(&record.payload)
+            .cmd("WAITAOF")
+            .arg(1)
+            .arg(self.replicas)
+            .arg(3000)
+            .query_async(&mut self.connection().await?)
+            .await?;
+        if same && (local != 1 || replicas < self.replicas) {
+            return Err("Redis event confirmation unavailable".into());
+        }
+        Ok(same)
+    }
     async fn prune(&self, through: i64) -> StoreResult<bool> {
         let mut conn = self.connection().await?;
         let prefix: StreamRangeReply = ::redis::cmd("XRANGE")

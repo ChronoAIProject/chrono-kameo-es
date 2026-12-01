@@ -1,0 +1,145 @@
+use super::*;
+use crate::{Aggregate, Entity, Journal};
+use mongodb::bson::oid::ObjectId;
+use std::num::NonZeroUsize;
+use std::sync::Arc;
+
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct Total(i64);
+impl Aggregate for Total {
+    type Event = i64;
+    fn apply(&mut self, delta: i64) -> StoreResult<()> {
+        self.0 += delta;
+        Ok(())
+    }
+}
+
+// Stop after publishing two events and recording the first in the journal.
+// A fresh broker connection must deliver both, including the lost acknowledgement.
+async fn recovery<F, Fut>(open: F, event_kind: &str) -> StoreResult<()>
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = StoreResult<Arc<dyn WriteQueue>>>,
+{
+    let client = mongodb::Client::with_uri_str(std::env::var("TEST_MONGODB_URI")?).await?;
+    let db = client.database(&format!("test_queue_{}", ObjectId::new()));
+    let settings = std::collections::HashMap::from([
+        ("EVENT_STORE_PROVIDER".into(), event_kind.into()),
+        ("REDIS_URL".into(), std::env::var("TEST_REDIS_URL")?),
+    ]);
+    let journal = Journal(crate::providers(&db, "counter", &settings)?);
+    let queue = open().await?;
+    journal.restore::<Total>().await?;
+    for (revision, payload) in [(1, "7"), (2, "2")] {
+        queue
+            .enqueue(Record {
+                revision,
+                payload: payload.into(),
+            })
+            .await?;
+    }
+    let first = queue.receive().await?.ok_or("first delivery missing")?;
+    assert_eq!(first.record.revision, 1);
+    assert!(journal.0.events.append(0, &first.record.payload).await?);
+    drop(queue);
+    let reopened = open().await?;
+    let mut owner = Entity::<Total>::write_behind_with_queue(
+        journal.clone(),
+        NonZeroUsize::MIN,
+        true,
+        reopened,
+    )
+    .await?;
+    owner
+        .execute(|state| {
+            assert_eq!(state.0, 9);
+            Ok::<_, ()>(5)
+        })
+        .await?;
+    owner.flush().await?;
+    drop(owner);
+    let queue = open().await?;
+    assert!(queue.receive().await?.is_none());
+    let (total, _) = journal.restore::<Total>().await?;
+    assert_eq!((total.revision, total.state.0), (3, 14));
+    queue
+        .enqueue(Record {
+            revision: 3,
+            payload: "99".into(),
+        })
+        .await?;
+    assert!(Entity::<Total>::write_behind_with_queue(
+        journal,
+        NonZeroUsize::MIN,
+        false,
+        queue.clone()
+    )
+    .await
+    .is_err());
+    assert_eq!(queue.receive().await?.unwrap().record.payload, "99");
+    db.drop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires MongoDB and AOF Redis"]
+async fn redis_queue_recovers_into_mongo() -> StoreResult<()> {
+    let url = std::env::var("TEST_REDIS_URL")?;
+    let stream = ObjectId::new().to_hex();
+    recovery(
+        || async {
+            Ok(Arc::new(RedisQueue::connect(&url, &stream, 0).await?) as Arc<dyn WriteQueue>)
+        },
+        "mongo",
+    )
+    .await
+}
+
+#[cfg(feature = "kafka")]
+#[tokio::test]
+#[ignore = "requires Kafka, MongoDB and AOF Redis"]
+async fn kafka_queue_recovers_into_redis() -> StoreResult<()> {
+    use rdkafka::{
+        admin::{AdminClient, AdminOptions, NewTopic, TopicReplication},
+        client::DefaultClientContext,
+        ClientConfig,
+    };
+    let mut config = ClientConfig::new();
+    config.set("bootstrap.servers", std::env::var("TEST_KAFKA_BROKERS")?);
+    let topic = format!("queue-{}", ObjectId::new());
+    let admin: AdminClient<DefaultClientContext> = config.create()?;
+    let options = AdminOptions::new();
+    let created = admin
+        .create_topics(
+            &[NewTopic::new(&topic, 1, TopicReplication::Fixed(1))],
+            &options,
+        )
+        .await?;
+    assert!(created[0].is_ok(), "{created:?}");
+    recovery(
+        || async {
+            Ok(Arc::new(
+                KafkaQueue::connect(config.clone(), &topic, 0, "order-writer", "counter").await?,
+            ) as Arc<dyn WriteQueue>)
+        },
+        "redis",
+    )
+    .await?;
+    admin.delete_topics(&[&topic], &options).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn memory_queue_releases_capacity_only_after_acknowledgement() -> StoreResult<()> {
+    let queue = MemoryQueue::new(NonZeroUsize::MIN);
+    let event = Record {
+        revision: 1,
+        payload: "7".into(),
+    };
+    queue.enqueue(event.clone()).await?;
+    let pending = queue.receive().await?.unwrap();
+    assert!(queue.enqueue(event.clone()).await.is_err());
+    assert_eq!(queue.receive().await?.unwrap(), pending);
+    queue.acknowledge(&pending).await?;
+    queue.enqueue(event).await
+}

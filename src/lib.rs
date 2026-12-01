@@ -12,6 +12,7 @@ pub use journal::{Aggregate, Journal, Versioned};
 pub use providers::providers;
 
 pub mod projection;
+pub mod queue;
 
 mod mongo;
 mod redis;
@@ -21,7 +22,7 @@ mod tests;
 pub const PAGE: usize = 256;
 pub type StoreResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Clone, Serialize, Deserialize)]
 pub struct Record {
     pub revision: i64,
     pub payload: String,
@@ -34,6 +35,18 @@ pub trait EventStore: Send + Sync {
     async fn append(&self, expected: i64, payload: &str) -> StoreResult<bool>;
     /// One ordered page in the range (after, through].
     async fn read(&self, after: i64, through: i64) -> StoreResult<Vec<Record>>;
+    /// Verify an earlier append on redelivery. Implementations with reads that
+    /// can observe unconfirmed writes must add their own durability barrier.
+    async fn confirmed(&self, record: &Record) -> StoreResult<bool> {
+        if record.revision < 1 {
+            return Ok(false);
+        }
+        Ok(self
+            .read(record.revision - 1, record.revision)
+            .await?
+            .first()
+            == Some(record))
+    }
     /// Remove at most one page through a durable snapshot. Preserve the head.
     async fn prune(&self, through: i64) -> StoreResult<bool>;
 }

@@ -156,3 +156,86 @@ async fn buffered_writers_stop_on_conflict_or_unknown_storage_outcome() {
         );
     }
 }
+
+#[tokio::test]
+async fn reopened_queue_recovers_both_sides_of_the_ack_boundary() {
+    use crate::queue::{MemoryQueue, WriteQueue};
+    let (gate, journal) = setup();
+    let queue = Arc::new(MemoryQueue::new(NonZeroUsize::new(2).unwrap()));
+    let first = Record {
+        revision: 1,
+        payload: "2".into(),
+    };
+    gate.log.lock().unwrap().push(first.clone());
+    queue.enqueue(first).await.unwrap();
+    queue
+        .enqueue(Record {
+            revision: 2,
+            payload: "3".into(),
+        })
+        .await
+        .unwrap();
+    gate.permit.add_permits(1);
+    let mut owner = Entity::<Counter>::write_behind_with_queue(
+        journal.clone(),
+        NonZeroUsize::MIN,
+        false,
+        queue.clone(),
+    )
+    .await
+    .unwrap();
+    assert!(queue.receive().await.unwrap().is_none());
+    gate.permit.add_permits(1);
+    owner
+        .execute(|s| {
+            assert_eq!(s.0, 5);
+            Ok::<_, ()>(4)
+        })
+        .await
+        .unwrap();
+    owner.flush().await.unwrap();
+    assert_eq!(journal.restore::<Counter>().await.unwrap().0.state.0, 9);
+}
+
+#[tokio::test]
+async fn ambiguous_queue_admission_stops_commands_and_flush_until_reopen() {
+    use crate::queue::{Delivery, MemoryQueue, WriteQueue};
+    struct LostReply(Arc<MemoryQueue>);
+    #[async_trait]
+    impl WriteQueue for LostReply {
+        async fn enqueue(&self, record: Record) -> StoreResult<()> {
+            self.0.enqueue(record).await?;
+            Err("lost broker reply".into())
+        }
+        async fn receive(&self) -> StoreResult<Option<Delivery>> {
+            self.0.receive().await
+        }
+        async fn acknowledge(&self, delivery: &Delivery) -> StoreResult<()> {
+            self.0.acknowledge(delivery).await
+        }
+    }
+    let (gate, journal) = setup();
+    let queue = Arc::new(MemoryQueue::new(NonZeroUsize::MIN));
+    let mut owner = Entity::<Counter>::write_behind_with_queue(
+        journal.clone(),
+        NonZeroUsize::MIN,
+        true,
+        Arc::new(LostReply(queue.clone())),
+    )
+    .await
+    .unwrap();
+    assert!(owner.execute(|_| Ok::<_, ()>(4)).await.is_err());
+    assert!(owner
+        .execute::<()>(|_| panic!("poisoned owner ran a decision"))
+        .await
+        .is_err());
+    assert!(owner.flush().await.is_err());
+    drop(owner);
+    gate.permit.add_permits(1);
+    let recovered =
+        Entity::<Counter>::write_behind_with_queue(journal.clone(), NonZeroUsize::MIN, true, queue)
+            .await
+            .unwrap();
+    recovered.flush().await.unwrap();
+    assert_eq!(journal.restore::<Counter>().await.unwrap().0.state.0, 4);
+}
