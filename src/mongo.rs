@@ -7,7 +7,7 @@ use mongodb::{
     },
     Collection, Database,
 };
-use std::time::Duration;
+use std::{fmt, sync::LazyLock, time::Duration};
 
 fn collection(db: &Database, name: &str) -> Collection<Document> {
     let options = CollectionOptions::builder()
@@ -84,6 +84,67 @@ impl StateStore for MongoStateStore {
     }
 }
 
+const BSON_DOCUMENT_LIMIT: usize = 16 * 1024 * 1024;
+static EVENT_OVERHEAD: LazyLock<usize> = LazyLock::new(|| {
+    bson::serialize_to_vec(&event(1, ""))
+        .expect("valid MongoDB event")
+        .len()
+});
+
+/// A serialized payload that cannot fit into a MongoDB event page.
+#[derive(Debug, PartialEq, Eq)]
+pub struct MongoEventTooLarge {
+    /// UTF-8 length of the submitted serialized payload.
+    pub payload_bytes: usize,
+    /// Maximum payload length, if the stream ID leaves room for an event.
+    pub max_payload_bytes: Option<usize>,
+}
+
+impl fmt::Display for MongoEventTooLarge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.max_payload_bytes {
+            Some(max) => write!(
+                f,
+                "MongoDB event payload is {} bytes, exceeding the {} byte limit for this stream",
+                self.payload_bytes, max
+            ),
+            None => {
+                f.write_str("MongoDB stream ID leaves no room for an event in one BSON document")
+            }
+        }
+    }
+}
+
+impl Error for MongoEventTooLarge {}
+
+/// Maximum UTF-8 bytes in a serialized MongoDB event payload for this stream.
+/// Returns None if the stream ID alone leaves no room for an event.
+pub fn mongo_event_max_payload_bytes(stream: &str) -> Option<usize> {
+    static HEAD_OVERHEAD: LazyLock<usize> = LazyLock::new(|| {
+        let mut head = active_page(1, 0, vec![event(1, "")]);
+        head.insert("_id", legacy_id("", -1));
+        head.insert("prunedThrough", 0_i64);
+        bson::serialize_to_vec(&head)
+            .expect("valid MongoDB head")
+            .len()
+    });
+    BSON_DOCUMENT_LIMIT
+        .checked_sub(*HEAD_OVERHEAD)?
+        .checked_sub(stream.len())
+}
+
+fn legacy_id(stream: &str, bucket: i64) -> Document {
+    doc! {"stream": stream, "bucket": bucket}
+}
+
+fn event(revision: i64, payload: &str) -> Document {
+    doc! {"revision": revision, "payload": payload}
+}
+
+fn active_page(revision: i64, page_after: i64, events: Vec<Document>) -> Document {
+    doc! {"revision": revision, "pageAfter": page_after, "sealed": false, "events": events}
+}
+
 pub(super) struct MongoEventStore {
     logs: Collection<Document>,
     stream: String,
@@ -96,16 +157,83 @@ impl MongoEventStore {
             stream: stream.into(),
         }
     }
-    // Bucket -1 is the permanent head. Other buckets hold sealed pages.
-    fn id(&self, bucket: i64) -> Document {
-        doc! { "stream": &self.stream, "bucket": bucket }
+
+    fn head_id(&self) -> Document {
+        doc! {"_id": legacy_id(&self.stream, -1)}
     }
+
+    fn archive_id(&self, through: i64) -> Document {
+        doc! {"stream": &self.stream, "through": through}
+    }
+
     fn entries(doc: Document) -> StoreResult<Vec<Record>> {
         #[derive(Deserialize)]
         struct Page {
             events: Vec<Record>,
         }
         Ok(bson::deserialize_from_document::<Page>(doc)?.events)
+    }
+
+    async fn archive(&self, old: &Document) -> StoreResult<()> {
+        let events = old.get_array("events")?;
+        if events.is_empty() {
+            return Ok(());
+        }
+        let revision = old.get_i64("revision")?;
+        let id = if old.contains_key("pageAfter") {
+            self.archive_id(revision)
+        } else {
+            // Reuse any archive left by an interrupted v0.3.0 rollover.
+            legacy_id(&self.stream, (revision - 1) / PAGE as i64)
+        };
+        self.logs
+            .update_one(doc! {"_id": id}, doc! {"$setOnInsert": {"events": events}})
+            .upsert(true)
+            .await?;
+        Ok(())
+    }
+
+    async fn replace_page(
+        &self,
+        filter: Document,
+        revision: i64,
+        page_after: i64,
+        events: Vec<Document>,
+    ) -> StoreResult<bool> {
+        let update = doc! {
+            "$set": active_page(revision, page_after, events),
+            "$max": {"prunedThrough": 0_i64}
+        };
+        Ok(self.logs.update_one(filter, update).await?.matched_count == 1)
+    }
+
+    async fn prune_archive(&self, page: Document, through: i64) -> StoreResult<()> {
+        let id = doc! {"_id": page.get_document("_id")?};
+        let last = page
+            .get_array("events")?
+            .last()
+            .and_then(bson::Bson::as_document)
+            .ok_or("missing last archived event")?
+            .get_i64("revision")?;
+        // A delayed rollover can retry its archive upsert after deletion. The
+        // watermark keeps that copy invisible and a later prune can reclaim it.
+        self.logs
+            .update_one(
+                self.head_id(),
+                doc! {"$max": {"prunedThrough": through.min(last)}},
+            )
+            .await?;
+        if last <= through {
+            self.logs.delete_one(id).await?;
+        } else {
+            self.logs
+                .update_one(
+                    id,
+                    doc! {"$pull": {"events": {"revision": {"$lte": through}}}},
+                )
+                .await?;
+        }
+        Ok(())
     }
 }
 
@@ -114,8 +242,8 @@ impl EventStore for MongoEventStore {
     async fn head(&self) -> StoreResult<i64> {
         let head = self
             .logs
-            .find_one(doc! {"_id": self.id(-1)})
-            .projection(doc! {"revision":1})
+            .find_one(self.head_id())
+            .projection(doc! {"revision": 1})
             .await?;
         Ok(match head {
             Some(d) => d.get_i64("revision")?,
@@ -124,61 +252,132 @@ impl EventStore for MongoEventStore {
     }
 
     async fn append(&self, expected: i64, payload: &str) -> StoreResult<bool> {
+        let max_payload_bytes = mongo_event_max_payload_bytes(&self.stream);
+        if max_payload_bytes.is_none_or(|max| payload.len() > max) {
+            return Err(MongoEventTooLarge {
+                payload_bytes: payload.len(),
+                max_payload_bytes,
+            }
+            .into());
+        }
         let revision = expected.checked_add(1).ok_or("stream exhausted")?;
-        let entry = doc! {"revision":revision, "payload":payload};
-        let head = doc! {"_id":self.id(-1), "revision":expected};
+        let entry = event(revision, payload);
+        let mut head = self.head_id();
+        head.insert("revision", expected);
         if expected == 0 {
-            // Initialize separately so all subsequent writes can use the same CAS.
+            let mut initial = active_page(0, 0, Vec::new());
+            initial.insert("prunedThrough", 0_i64);
             self.logs
-                .update_one(
-                    doc! {"_id":self.id(-1)},
-                    doc! {"$setOnInsert":{"revision":0_i64,"events":[]}},
-                )
+                .update_one(self.head_id(), doc! {"$setOnInsert": initial})
                 .upsert(true)
                 .await?;
         }
-        let update = if expected > 0 && expected % PAGE as i64 == 0 {
-            // Persist the old page before replacing the active array. A crash at
-            // either write leaves a readable log. Concurrent writers archive the same page.
-            let Some(old) = self.logs.find_one(head.clone()).await? else {
-                return Ok(false);
-            };
-            let events = old.get_array("events")?;
-            if !events.is_empty() {
-                self.logs
-                    .update_one(
-                        doc! {"_id":self.id((expected-1) / PAGE as i64)},
-                        doc! {"$setOnInsert":{"events":events}},
-                    )
-                    .upsert(true)
-                    .await?;
-            }
-            doc! {"$set":{"revision":revision,"events":[entry]}}
-        } else {
-            doc! {"$set":{"revision":revision},"$push":{"events":entry}}
+
+        // BSON adds the event document, a one-byte type and the NUL-terminated array key.
+        let entry_bytes = (*EVENT_OVERHEAD + payload.len()) as i64;
+        let mut fits = head.clone();
+        fits.insert("sealed", false);
+        fits.insert(
+            "$expr",
+            doc! {"$and": [
+                {"$lt": [{"$subtract": ["$revision", "$pageAfter"]}, PAGE as i64]},
+                {"$lte": [
+                    {"$add": [
+                        {"$bsonSize": "$$ROOT"},
+                        entry_bytes + 2,
+                        {"$strLenBytes": {"$toString": {"$size": "$events"}}}
+                    ]},
+                    BSON_DOCUMENT_LIMIT as i64
+                ]}
+            ]},
+        );
+        let update = doc! {"$set": {"revision": revision}, "$push": {"events": &entry}};
+        if self.logs.update_one(fits, update).await?.matched_count == 1 {
+            return Ok(true);
+        }
+
+        // Seal before archiving so a smaller competing append cannot extend
+        // the page after its archive has been written. A retry can finish a seal.
+        let Some(old) = self
+            .logs
+            .find_one_and_update(
+                head.clone(),
+                // A legacy head cannot grow after upgrade. Keep its original
+                // BSON size, since it may already be full.
+                vec![doc! {"$set": {"sealed": {"$cond": [
+                    {"$eq": [{"$type": "$pageAfter"}, "missing"]}, "$$REMOVE", true
+                ]}}}],
+            )
+            .return_document(mongodb::options::ReturnDocument::After)
+            .await?
+        else {
+            return Ok(false);
         };
-        Ok(self.logs.update_one(head, update).await?.matched_count == 1)
+        self.archive(&old).await?;
+        self.replace_page(head, revision, expected, vec![entry])
+            .await
     }
 
     async fn read(&self, after: i64, through: i64) -> StoreResult<Vec<Record>> {
-        // Check the active page first. When it moves, its archive is already durable.
+        let after = after.max(0);
+        if after >= through {
+            return Ok(Vec::new());
+        }
         let bucket = after / PAGE as i64;
         let last = bucket.saturating_add(1).saturating_mul(PAGE as i64);
-        let current = self
+        // Read active-page metadata and, if applicable, its events together.
+        // An active page moved by a concurrent append is already archived.
+        let contains_next = doc! {"$cond": [
+            {"$eq": [{"$type": "$pageAfter"}, "missing"]},
+            {"$lte": ["$revision", last]},
+            {"$lte": ["$pageAfter", {"$max": [after, "$prunedThrough"]}]}
+        ]};
+        let Some(head) = self
             .logs
-            .find_one(doc! {"_id":self.id(-1),"revision":{"$lte":last}})
-            .await?;
-        let page = match current {
-            Some(doc) => Some(doc),
-            None => self.logs.find_one(doc! {"_id":self.id(bucket)}).await?,
+            .find_one(self.head_id())
+            .projection(doc! {
+                "pageAfter": 1,
+                "prunedThrough": 1,
+                "events": {"$cond": [contains_next, "$events", "$$REMOVE"]}
+            })
+            .await?
+        else {
+            return Ok(Vec::new());
         };
-        Ok(match page {
-            Some(doc) => Self::entries(doc)?
+        let after = after.max(head.get_i64("prunedThrough").unwrap_or(0));
+        if after >= through {
+            return Ok(Vec::new());
+        }
+        let in_range = |e: &Record| e.revision > after && e.revision <= through;
+        if head.contains_key("events") {
+            return Ok(Self::entries(head)?.into_iter().filter(in_range).collect());
+        }
+        if let Some(legacy) = self
+            .logs
+            .find_one(doc! {"_id": legacy_id(&self.stream, after / PAGE as i64)})
+            .await?
+        {
+            let entries: Vec<_> = Self::entries(legacy)?
                 .into_iter()
-                .filter(|e| e.revision > after && e.revision <= through)
-                .collect(),
-            None => Vec::new(),
-        })
+                .filter(in_range)
+                .collect();
+            if !entries.is_empty() {
+                return Ok(entries);
+            }
+        }
+        let Ok(page_after) = head.get_i64("pageAfter") else {
+            return Ok(Vec::new());
+        };
+        let archived = doc! {"_id": {
+            "$gt": self.archive_id(after),
+            "$lte": self.archive_id(page_after)
+        }};
+        Ok(
+            match self.logs.find_one(archived).sort(doc! {"_id": 1}).await? {
+                Some(page) => Self::entries(page)?.into_iter().filter(in_range).collect(),
+                None => Vec::new(),
+            },
+        )
     }
 
     async fn read_for_replay(&self, after: i64, through: i64) -> StoreResult<Vec<Record>> {
@@ -187,29 +386,74 @@ impl EventStore for MongoEventStore {
     }
 
     async fn prune(&self, through: i64) -> StoreResult<bool> {
-        // The compound BSON _id keeps each stream's sealed pages in revision order.
-        let older = doc! {"_id":{"$gte":self.id(0), "$lte":self.id((through-1) / PAGE as i64)},
-        "events.0.revision":{"$lte":through}};
-        if let Some(page) = self.logs.find_one(older).sort(doc! {"_id":1}).await? {
-            let id = doc! {"_id":page.get_document("_id")?};
-            if Self::entries(page)?
-                .last()
-                .is_some_and(|e| e.revision <= through)
-            {
-                self.logs.delete_one(id).await?;
-            } else {
-                self.logs
-                    .update_one(id, doc! {"$pull":{"events":{"revision":{"$lte":through}}}})
-                    .await?;
-            }
-            return Ok(true);
+        if through <= 0 {
+            return Ok(false);
         }
-        self.logs
-            .update_one(
-                doc! {"_id":self.id(-1)},
-                doc! {"$pull":{"events":{"revision":{"$lte":through}}}},
-            )
-            .await?;
-        Ok(false)
+        loop {
+            let Some(head) = self
+                .logs
+                .find_one(self.head_id())
+                .projection(doc! {
+                    "revision": 1,
+                    "pageAfter": 1,
+                    "events": {"$cond": [
+                        {"$eq": [{"$type": "$pageAfter"}, "missing"]}, "$events", "$$REMOVE"
+                    ]}
+                })
+                .await?
+            else {
+                return Ok(false);
+            };
+            let revision = head.get_i64("revision")?;
+            let through = through.min(revision);
+            if through == 0 {
+                return Ok(false);
+            }
+            let Ok(page_after) = head.get_i64("pageAfter") else {
+                // Move the v0.3.0 active page into its legacy archive before
+                // adding the cleanup watermark to the head.
+                self.archive(&head).await?;
+                let mut legacy = self.head_id();
+                legacy.insert("revision", revision);
+                legacy.insert("pageAfter", doc! {"$exists": false});
+                self.replace_page(legacy, revision, revision, Vec::new())
+                    .await?;
+                continue;
+            };
+            let covered = doc! {"$lte": through};
+            let legacy = doc! {
+                "_id": {
+                    "$gte": legacy_id(&self.stream, 0),
+                    "$lte": legacy_id(&self.stream, (through - 1) / PAGE as i64)
+                },
+                "events.0.revision": &covered
+            };
+            let archived = doc! {
+                "_id": {"$gt": self.archive_id(0), "$lte": self.archive_id(page_after)},
+                "events.0.revision": &covered
+            };
+            for filter in [legacy, archived] {
+                if let Some(page) = self.logs.find_one(filter).sort(doc! {"_id": 1}).await? {
+                    self.prune_archive(page, through).await?;
+                    return Ok(true);
+                }
+            }
+
+            let mut active = self.head_id();
+            active.insert("pageAfter", page_after);
+            let result = self
+                .logs
+                .update_one(
+                    active,
+                    doc! {
+                        "$max": {"prunedThrough": through},
+                        "$pull": {"events": {"revision": covered}}
+                    },
+                )
+                .await?;
+            if result.matched_count == 1 {
+                return Ok(false);
+            }
+        }
     }
 }

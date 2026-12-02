@@ -82,6 +82,10 @@ WRITE_QUEUE_PROVIDER=kafka WRITE_QUEUE_KAFKA_BROKERS=127.0.0.1:9092 \
 
 `EventStore` 提供按预期版本追加、分页读取、查询末尾版本和清理。`StateStore` 保存带版本的快照。`Journal::mongo` 使用已有数据库作为两种存储，支持单节点 MongoDB 及副本集。默认等待多数派写入日志确认。
 
+MongoDB EventStore 的单条载荷上限由 `mongo_event_max_payload_bytes(stream)` 给出。按序列化后的 UTF-8 字节计数，例如 JSON 字符串的引号和转义也计入。函数从 MongoDB 的 16 MiB BSON 文档上限扣除流 ID 和事件页所需的字段开销。超限时，`EventStore::append` 在写日志前返回可从 `StoreResult` 的错误中向下转型得到的 `MongoEventTooLarge`。调用方可用同一预期版本提交较小事件。该上限适用于 MongoDB 的事件载荷。快照仍受 MongoDB 的文档上限约束。
+
+MongoDB 事件页最多容纳 256 条事件。加入下一条事件会超过 BSON 上限时提前换页，回放按版本继续。新版本可直接恢复 v0.3.0 的归档页、活跃页和快照，已有记录按原载荷读取。接续写入同一条流前，请将写入方和回放方都更新到支持新页布局的版本。
+
 需要 Redis Streams 时，用 `Journal(providers(&db, stream, &settings)?)` 打开同一接口。在 settings 中指定 `EVENT_STORE_PROVIDER=redis` 和 `REDIS_URL`。`STATE_STORE_PROVIDER=mongo` 是默认值。使用开启 AOF、配置 noeviction 的 Redis 7.2+。确认追加使用同一连接的 XADD 和 WAITAOF。`REDIS_AOF_REPLICAS` 可增加必须刷盘的副本数，默认 0。部署自动故障切换时需要提升包含已确认写入的副本。同一逻辑流的所有进程应连接同一组存储。快照集合记录事件存储实现，配置冲突会返回错误。
 
 Redis 的 `EventStore::head` 和 `read` 报告可见数据，追加确认超时后也可能读到该条记录。恢复、命令决策和快照以已有持久快照及通过当前 AOF 确认要求的后续事件为准。确认条件不足时，恢复和检查点返回错误。持有原事件的调用方可以用 `EventStore::confirmed` 核对同版载荷，写回队列重开时会自动核对。清理只处理快照已覆盖且通过存储确认的事件。旧快照可作为恢复起点，即使覆盖的日志已经清理。

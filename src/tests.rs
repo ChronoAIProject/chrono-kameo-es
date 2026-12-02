@@ -941,3 +941,328 @@ async fn elastic_index_supports_search_and_ignores_stale_revisions() {
         .error_for_status()
         .unwrap();
 }
+
+#[derive(Default, Serialize, Deserialize)]
+struct PayloadBytes(usize);
+
+impl Aggregate for PayloadBytes {
+    type Event = String;
+
+    fn apply(&mut self, payload: String) -> StoreResult<()> {
+        self.0 += payload.len();
+        Ok(())
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_MONGODB_URI"]
+async fn mongo_payloads_roll_by_bytes_and_reject_oversize_before_writing() {
+    use mongodb::{
+        event::{command::CommandEvent, EventHandler},
+        options::{Acknowledgment, ClientOptions, CollectionOptions, ReadConcern, WriteConcern},
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    use std::time::{Duration, Instant};
+
+    let writes = Arc::new(AtomicUsize::new(0));
+    let mut options = ClientOptions::parse(std::env::var("TEST_MONGODB_URI").unwrap())
+        .await
+        .unwrap();
+    let counter = writes.clone();
+    options.command_event_handler = Some(EventHandler::callback(move |event| match event {
+        CommandEvent::Started(event)
+            if matches!(event.command_name.as_str(), "update" | "findAndModify") =>
+        {
+            counter.fetch_add(1, Relaxed);
+        }
+        _ => {}
+    }));
+    let client = mongodb::Client::with_options(options).unwrap();
+    let db = client.database(&format!("test_mongo_size_{}", ObjectId::new()));
+    let logs = db.collection_with_options::<mongodb::bson::Document>(
+        "eventStreams",
+        CollectionOptions::builder()
+            .read_concern(ReadConcern::majority())
+            .write_concern(
+                WriteConcern::builder()
+                    .w(Acknowledgment::Majority)
+                    .journal(true)
+                    .w_timeout(Duration::from_secs(4))
+                    .build(),
+            )
+            .build(),
+    );
+    let journal = Journal::mongo(&db, "size").unwrap();
+    let events = &journal.0.events;
+    let event = "a".repeat(1024 * 1024);
+    let payload = serde_json::to_string(&event).unwrap();
+    let iterations = 32_i64;
+
+    // Reproduce the v0.3.0 append sequence using its collection and BSON layout.
+    let legacy = doc! {"stream": "old!", "bucket": -1_i64};
+    let before = writes.load(Relaxed);
+    // Warm the same client's connections before measuring the first write.
+    db.run_command(doc! {"ping": 1}).await.unwrap();
+    let start = Instant::now();
+    logs.update_one(
+        doc! {"_id": &legacy},
+        doc! {"$setOnInsert": {"revision": 0_i64, "events": []}},
+    )
+    .upsert(true)
+    .await
+    .unwrap();
+    let mut legacy_appends = 0;
+    for expected in 0..iterations {
+        if expected == 15 {
+            eprintln!(
+                "v0.3.0 first 15 appends: {} write commands, elapsed {:?}",
+                writes.load(Relaxed) - before,
+                start.elapsed()
+            );
+        }
+        let next = expected + 1;
+        let write = logs
+            .update_one(
+                doc! {"_id": &legacy, "revision": expected},
+                doc! {
+                    "$set": {"revision": next},
+                    "$push": {"events": {"revision": next, "payload": &payload}}
+                },
+            )
+            .await;
+        match write {
+            Ok(result) => {
+                assert_eq!(result.matched_count, 1);
+                legacy_appends += 1;
+            }
+            Err(error) => {
+                assert!(error.to_string().contains("17419"), "{error}");
+                break;
+            }
+        }
+    }
+    let legacy_write_time = start.elapsed();
+    let legacy_writes = writes.load(Relaxed) - before;
+    assert_eq!(legacy_appends, 15);
+    let legacy_journal = Journal::mongo(&db, "old!").unwrap();
+    let start = Instant::now();
+    let (legacy_state, _) = legacy_journal.restore::<PayloadBytes>().await.unwrap();
+    let legacy_read_time = start.elapsed();
+    assert_eq!(legacy_state.revision, legacy_appends);
+    assert_eq!(legacy_state.state.0, event.len() * legacy_appends as usize);
+    eprintln!(
+        "v0.3.0: {legacy_appends} appends, {legacy_writes} write commands, {} payload bytes replayed, append {:?}, restore {:?}",
+        payload.len() * legacy_appends as usize, legacy_write_time, legacy_read_time
+    );
+
+    let before = writes.load(Relaxed);
+    let start = Instant::now();
+    for expected in 0..legacy_appends {
+        assert!(events.append(expected, &payload).await.unwrap());
+    }
+    let prefix_write_time = start.elapsed();
+    let prefix_writes = writes.load(Relaxed) - before;
+    let start = Instant::now();
+    let (prefix, _) = journal.restore::<PayloadBytes>().await.unwrap();
+    assert_eq!(
+        (prefix.revision, prefix.state.0),
+        (legacy_state.revision, legacy_state.state.0)
+    );
+    eprintln!(
+        "byte-bound first {legacy_appends} appends: {prefix_writes} write commands, {} payload bytes replayed, append {prefix_write_time:?}, restore {:?}",
+        payload.len() * legacy_appends as usize,
+        start.elapsed()
+    );
+    let before_tail = writes.load(Relaxed);
+    let start = Instant::now();
+    for expected in legacy_appends..iterations {
+        assert!(events.append(expected, &payload).await.unwrap());
+    }
+    let write_time = prefix_write_time + start.elapsed();
+    let command_count = prefix_writes + writes.load(Relaxed) - before_tail;
+    let start = Instant::now();
+    let (state, _) = journal.restore::<PayloadBytes>().await.unwrap();
+    let read_time = start.elapsed();
+    assert_eq!(state.revision, iterations);
+    assert_eq!(state.state.0, event.len() * iterations as usize);
+    eprintln!(
+        "byte-bound: {iterations} appends, {command_count} write commands, {} payload bytes replayed, append {write_time:?}, restore {read_time:?}",
+        payload.len() * iterations as usize
+    );
+    let mut after = 0;
+    while after < iterations {
+        let page = events.read(after, iterations).await.unwrap();
+        assert!(!page.is_empty());
+        for record in page {
+            after += 1;
+            assert_eq!(record.revision, after);
+            assert_eq!(record.payload, payload);
+        }
+    }
+    assert_eq!(after, iterations);
+
+    let stream = "边界";
+    let boundary = Journal::mongo(&db, stream).unwrap();
+    let events = &boundary.0.events;
+    let max = mongo_event_max_payload_bytes(stream).unwrap();
+    let oversized = format!("{}é", "a".repeat(max - 1));
+    let before = writes.load(Relaxed);
+    let error = events.append(0, &oversized).await.unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<MongoEventTooLarge>(),
+        Some(&MongoEventTooLarge {
+            payload_bytes: max + 1,
+            max_payload_bytes: Some(max),
+        }),
+    );
+    assert_eq!(writes.load(Relaxed), before);
+    assert_eq!(events.head().await.unwrap(), 0);
+    let at_limit = &oversized[..max - 1];
+    let at_limit = format!("{at_limit}a");
+    assert!(events.append(0, &at_limit).await.unwrap());
+    assert!(events.append(1, &at_limit).await.unwrap());
+    let before = writes.load(Relaxed);
+    assert!(events
+        .append(2, &oversized)
+        .await
+        .unwrap_err()
+        .is::<MongoEventTooLarge>());
+    assert_eq!(writes.load(Relaxed), before);
+    assert!(events.append(2, "small").await.unwrap());
+    assert_eq!(events.read(0, 3).await.unwrap()[0].payload, at_limit);
+    assert_eq!(events.read(1, 3).await.unwrap()[0].payload, at_limit);
+    assert_eq!(events.read(2, 3).await.unwrap()[0].payload, "small");
+    eprintln!("Exact MongoDB limit for the six-byte stream ID: {max} payload bytes");
+
+    // A small event can fit in the page that a larger competitor needs to seal.
+    let racing = Journal::mongo(&db, "racing").unwrap();
+    let racing = &racing.0.events;
+    let nearly_full = "b".repeat(mongo_event_max_payload_bytes("racing").unwrap() - 128);
+    assert!(racing.append(0, &nearly_full).await.unwrap());
+    let large = "c".repeat(256);
+    let (big, small) = tokio::join!(racing.append(1, &large), racing.append(1, "small"));
+    let (big, small) = (big.unwrap(), small.unwrap());
+    assert_ne!(big, small);
+    assert_eq!(racing.head().await.unwrap(), 2);
+    assert_eq!(
+        racing.read(1, 2).await.unwrap(),
+        [Record {
+            revision: 2,
+            payload: if big { large } else { "small".into() },
+        }]
+    );
+
+    // A v0.3.0 head can occupy the full BSON budget and hold a payload larger
+    // than the new layout's per-event limit.
+    let legacy_stream = "max!";
+    let legacy_id = doc! {"stream": legacy_stream, "bucket": -1_i64};
+    let mut legacy_head = doc! {
+        "_id": legacy_id, "revision": 1_i64, "events": [{"revision": 1_i64, "payload": ""}]
+    };
+    let legacy_overhead = mongodb::bson::serialize_to_vec(&legacy_head).unwrap().len();
+    let legacy_payload = "b".repeat(16 * 1024 * 1024 - legacy_overhead);
+    legacy_head.insert(
+        "events",
+        vec![doc! {"revision": 1_i64, "payload": &legacy_payload}],
+    );
+    logs.insert_one(legacy_head).await.unwrap();
+    let legacy = Journal::mongo(&db, legacy_stream).unwrap();
+    assert!(legacy.0.events.append(1, "spare").await.unwrap());
+    assert_eq!(
+        legacy.0.events.read(0, 2).await.unwrap()[0].payload,
+        legacy_payload
+    );
+    assert_eq!(
+        legacy.0.events.read(1, 2).await.unwrap()[0].payload,
+        "spare"
+    );
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_MONGODB_URI"]
+async fn mongo_legacy_pages_recover_and_roll_over_with_concurrent_writers() {
+    let client = mongodb::Client::with_uri_str(std::env::var("TEST_MONGODB_URI").unwrap())
+        .await
+        .unwrap();
+    let db = client.database(&format!("test_mongo_legacy_{}", ObjectId::new()));
+    let logs = db.collection::<mongodb::bson::Document>("eventStreams");
+    let stream = "legacy";
+    let end = PAGE as i64 * 2;
+    let old_page = |from, through| {
+        (from..=through)
+            .map(|revision| doc! {"revision": revision, "payload": "1"})
+            .collect::<Vec<_>>()
+    };
+    let old_head = doc! {"stream": stream, "bucket": -1_i64};
+    let old_tail = old_page(PAGE as i64 + 1, end);
+    logs.insert_many([
+        doc! {"_id": {"stream": stream, "bucket": 0_i64}, "events": old_page(1_i64, PAGE as i64)},
+        // An interrupted v0.3.0 rollover can leave an archive and head for the same page.
+        doc! {"_id": {"stream": stream, "bucket": 1_i64}, "events": &old_tail},
+        doc! {"_id": &old_head, "revision": end, "events": &old_tail},
+    ])
+    .await
+    .unwrap();
+    let snapshot = PAGE as i64 - 1;
+    db.collection::<mongodb::bson::Document>("stateSnapshots")
+        .insert_one(doc! {
+            "_id": stream, "eventStore": "mongo", "revision": snapshot,
+            "payload": snapshot.to_string()
+        })
+        .await
+        .unwrap();
+    let journal = Journal::mongo(&db, stream).unwrap();
+    let (state, loaded) = journal.restore::<Counter>().await.unwrap();
+    assert_eq!(
+        (state.revision, state.state.0, loaded),
+        (end, end, snapshot)
+    );
+    let events = &journal.0.events;
+    let (left, right) = tokio::join!(events.append(end, "2"), events.append(end, "3"));
+    let (left, right) = (left.unwrap(), right.unwrap());
+    assert_ne!(left, right);
+    let increment = if left { 2 } else { 3 };
+    assert_eq!(events.head().await.unwrap(), end + 1);
+    assert_eq!(
+        journal.restore::<Counter>().await.unwrap().0.state.0,
+        end + increment
+    );
+
+    // Stop after sealing a new-format page and then race the retries.
+    logs.update_one(
+        doc! {"_id": &old_head, "revision": end + 1},
+        doc! {"$set": {"sealed": true}},
+    )
+    .await
+    .unwrap();
+    let (left, right) = tokio::join!(events.append(end + 1, "4"), events.append(end + 1, "5"));
+    let (left, right) = (left.unwrap(), right.unwrap());
+    assert_ne!(left, right);
+    let total = end + increment + if left { 4 } else { 5 };
+    assert!(journal.checkpoint::<Counter>(true).await.unwrap());
+    assert!(journal.checkpoint::<Counter>(true).await.unwrap());
+    assert!(journal.checkpoint::<Counter>(true).await.unwrap());
+    assert!(!journal.checkpoint::<Counter>(true).await.unwrap());
+    assert_eq!(logs.count_documents(doc! {}).await.unwrap(), 1);
+    assert_eq!(events.head().await.unwrap(), end + 2);
+    assert!(events.read(0, end + 2).await.unwrap().is_empty());
+
+    // Simulate a losing writer which reaches its archive upsert after cleanup.
+    logs.insert_one(doc! {
+        "_id": {"stream": stream, "through": end + 1},
+        "events": [{"revision": end + 1, "payload": increment.to_string()}]
+    })
+    .await
+    .unwrap();
+    assert!(events.read(0, end + 2).await.unwrap().is_empty());
+    assert!(journal.checkpoint::<Counter>(true).await.unwrap());
+    assert_eq!(logs.count_documents(doc! {}).await.unwrap(), 1);
+    assert!(events.append(end + 2, "6").await.unwrap());
+    let (state, loaded) = journal.restore::<Counter>().await.unwrap();
+    assert_eq!(
+        (state.revision, state.state.0, loaded),
+        (end + 3, total + 6, end + 2)
+    );
+    db.drop().await.unwrap();
+}
