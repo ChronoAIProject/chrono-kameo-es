@@ -61,6 +61,9 @@ accept_checksum() {
         fail "SHA-256 mismatch for $3"
     fi
 }
+record_verified_executable() {
+    printf '%s' "$2" > "$work/$1.path"
+}
 publish_selection() {
     # $1 is the staged selection, $2 the mv destination, $3 the file to remove.
     # Installation, digest and path failures keep the previous file by exiting before this call.
@@ -234,6 +237,7 @@ mise -C "$work" install
 while read -r command expected; do
     executable=$(mise -C "$work" which "$command")
     verify "$executable" "${expected#sha256:}"
+    record_verified_executable "$command" "$executable"
 done < "$work/checksums"
 validate_target
 if [ -s "$data" ]; then
@@ -242,3 +246,4 @@ if [ -s "$data" ]; then
 fi
 publish_selection "$data" "$selection/" "$resolved"
 rm -f "$legacy"
+sh .chrono-harness/ci/bootstrap.sh --verified "$work"
