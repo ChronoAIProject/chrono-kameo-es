@@ -96,7 +96,7 @@ Redis 的 `EventStore::head` 和 `read` 报告可见数据，追加确认超时�
 
 ## 构建查询投影
 
-命令成功后可将流 ID 交给独立的投影任务。任务对该流调用一次 `project`，把最新可恢复状态映射为查询文档。投影以稳定的文档 ID 和事件版本更新，同一任务可重试，较慢的任务无法覆盖较新版本。业务应包含重启后重新投递或枚举流的入口。若进程在命令提交后、投递任务前退出，后台对账可以再次调用同一个函数。库不保证消息从业务队列到索引的投递；消费进度由接入的队列负责。
+命令成功后可将流 ID 交给独立的投影任务。任务对该流调用一次 `project`，把最新可恢复状态映射为查询文档。投影以稳定的文档 ID 和事件版本更新，同一任务可重试，较慢的任务无法覆盖较新版本。业务负责重启后重新投递或枚举流。通过队列投递投影任务时，业务消费者在 `project` 成功后确认该任务。
 
 ```rust,ignore
 let target = MongoProjection(db.collection("orderSummary"));
@@ -111,6 +111,30 @@ journal.project::<Order>(&target, "42", |order| json!({"shipped": order.shipped}
 ```
 
 投影可见性是最终一致的。需要读后立即验证的业务从命令结果或权威存储读取。权限检查也应使用权威状态。想投影已经被清理的历史字段时，需事先将字段纳入可恢复的状态，或保留完整事件。变更投影结构时建立新集合或索引，重建后切换读侧。
+
+### 补回订单查询文档
+
+在空的 MongoDB 演示数据库中提交两笔订单。只投影 `first`，用第二次 `ship` 成功后直接退出模拟提交后漏掉投影。
+
+```sh
+export MONGODB_URI=mongodb://127.0.0.1:27017/orders_reconcile_demo
+export EVENT_STORE_PROVIDER=mongo ORDER_WRITE_MODE=durable
+cargo run --locked --example order -- ship first
+cargo run --locked --example order -- project first
+cargo run --locked --example order -- ship missed
+mongosh --quiet "$MONGODB_URI" --eval 'EJSON.stringify(db.orderSummary.find().sort({_id: 1}).toArray())'
+```
+
+此时查询只返回 `{"_id":"first","revision":1,"shipped":true}`。`reconcile` 从同一个 MongoDB 数据库的 `stateSnapshots` 读取已绑定的 `order/` 流 ID，按绑定选择 MongoDB 或 Redis 事件库。Redis 订单使用写入时连接的 `REDIS_URL`。命令对每个流从快照和后续事件恢复，通过相同的 `project` 写入 `orderSummary`。版本为 0 的空流不生成查询文档。
+
+```sh
+cargo run --locked --example order -- reconcile
+mongosh --quiet "$MONGODB_URI" --eval 'EJSON.stringify(db.orderSummary.find().sort({_id: 1}).toArray())'
+```
+
+命令输出 `Reconciled 2 orders`。查询返回 `first` 和 `missed`，两条文档的 `revision` 都是 `1`，`shipped` 都是 `true`。
+
+订单应用在 MongoDB 确认每次投影写入后继续，整轮完成才成功退出。中途退出或失败时，重新执行 `reconcile` 会从头扫描。已写入的文档保留，等版本或更低版本的投影无须替换它们。再次运行也能覆盖上一轮扫描期间新提交的订单。
 
 ## 部署与验收
 

@@ -22,3 +22,7 @@ reqwest = { optional = true, version = "0.12", default-features = false, feature
 
 [dev-dependencies]
 kameo = { version = "0.22", default-features = false, features = ["macros"] }
+
+[[example]]
+name = "order"
+test = true
