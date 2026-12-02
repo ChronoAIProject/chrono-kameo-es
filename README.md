@@ -86,7 +86,7 @@ WRITE_QUEUE_PROVIDER=kafka WRITE_QUEUE_KAFKA_BROKERS=127.0.0.1:9092 \
 
 Redis 的 `EventStore::head` 和 `read` 报告可见数据，追加确认超时后也可能读到该条记录。恢复、命令决策和快照以已有持久快照及通过当前 AOF 确认要求的后续事件为准。确认条件不足时，恢复和检查点返回错误。持有原事件的调用方可以用 `EventStore::confirmed` 核对同版载荷，写回队列重开时会自动核对。清理只处理快照已覆盖且通过存储确认的事件。旧快照可作为恢复起点，即使覆盖的日志已经清理。
 
-`Entity::open(journal, true)` 开启空闲清理。空闲 5 秒后后台写快照，每轮最多清理 256 条已覆盖事件。持久优先实体可清理到当前句柄最后一次成功提交的版本，以持久快照覆盖的版本为上限。尚无成功提交的句柄和独立维护任务 `Journal::checkpoint::<A>(true)` 都清理到快照版本的前一条，保留同一条流的 FIFO 写者在丢失确认后可能重投的载荷。写回实体开启清理时，其后台任务还可清理到已成功确认消费的版本。若旧版清理已经删除待确认载荷，重开仍会报错并保留回执。直接调用 `EventStore::prune` 的应用须自行提供持久快照和写回消费确认共同覆盖的版本。默认示例保留日志。若审计或未来投影需要逐条历史，应保留日志并备份。丢弃最后一个实体后，后台工作会随发送端关闭而结束。
+`Entity::open(journal, true)` 开启空闲清理。空闲 5 秒后后台写快照，每轮最多清理 256 条已覆盖事件。持久优先实体可清理到当前句柄最后一次成功提交的版本，以持久快照覆盖的版本为上限。尚无成功提交的句柄和独立维护任务 `Journal::checkpoint::<A>(true)` 都清理到快照版本的前一条，保留同一条流的 FIFO 写者在丢失确认后可能重投的载荷。写回实体开启清理时，启动后先保留恢复时的最后一条事件，即使队列显示为空。当前句柄成功确认消费后，后台任务可清理到该回执对应的版本。若旧版清理已经删除待确认载荷，重开仍会报错并保留回执。直接调用 `EventStore::prune` 的应用须自行提供持久快照和写回消费确认共同覆盖的版本。默认示例保留日志。若审计或未来投影需要逐条历史，应保留日志并备份。丢弃最后一个实体后，后台工作会随发送端关闭而结束。
 
 遇到旧版本留下的不可回放事件时，从打开流时使用的流 ID 和 `ReplayError::revision` 定位记录。[诊断与恢复](docs/storage-contracts.md#恢复无法回放的历史事件)
 
@@ -114,4 +114,4 @@ API 副本共享权威存储，负载均衡后可水平扩展。对每条流的�
 
 以仓库固定的 Rust 工具链运行 `cargo fmt --check` 和 `cargo clippy --all-targets --all-features --locked -- -D warnings`。设置 `TEST_MONGODB_URI`、`TEST_REDIS_URL`、`TEST_ELASTICSEARCH_URL` 和 `TEST_KAFKA_BROKERS` 后，运行 `cargo test --all-features --locked -- --include-ignored`。真实服务的契约验收与模板安装检查分别执行。[CI 服务配置](.github/workflows/library.yml) · [仓库工具说明](.chrono-harness/USAGE.md)
 
-验证 Redis 确认条件恢复时，使用两个独立的临时 Redis 实例，均开启 AOF，并用回环地址设置 `TEST_REDIS_URL` 和 `TEST_REDIS_REPLICA_URL`。主实例起初没有副本。契约测试 `redis_unconfirmed_tail_cannot_advance_snapshot` 验证确认不足，然后通过 `REPLICAOF` 接入第二个实例并验证恢复。
+验证 Redis 确认条件恢复时，使用两个独立的临时 Redis 实例，均开启 AOF，并用回环地址设置 `TEST_REDIS_URL` 和 `TEST_REDIS_REPLICA_URL`。主实例起初没有副本。设置 `TEST_MONGODB_URI` 后单独运行 `cargo test --locked redis_unconfirmed_tail_cannot_advance_snapshot -- --ignored --nocapture`。测试先验证事件追加确认不足，再通过 `REPLICAOF` 接入副本并验证恢复。随后断开复制，验证主实例显示队列为空时空闲清理仍保留载荷，再提升副本并核对重投。
