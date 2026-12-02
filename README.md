@@ -2,6 +2,21 @@
 
 这是一个可用 Cargo 引用的 Rust 库，附带显式编写的 Kameo 订单示例。业务给出命令、事件和状态转换。库负责按预期版本持久化事件、处理竞争写入、恢复状态、保存快照，以及把状态投影到可查询的文档。
 
+## 第一次运行
+
+在本仓根目录使用 Rust 1.97 运行一笔内存订单。无需设置环境变量、启动数据库或启用 Cargo feature。
+
+```sh
+cargo run --locked --example order
+```
+
+```text
+In-memory demo (state is discarded on exit)
+Accepted revision 1
+```
+
+退出后这笔订单随进程释放。业务代码可直接用 `Entity::<Order>::memory()` 和同一个 `execute` 接口。要让指定订单跨重启保留，请提供带数据库名的 `MONGODB_URI`，然后运行 `cargo run --locked --example order -- ship 42`。在默认持久化模式下，缺少连接配置会在接受订单前报错。[0.4.x 冻结范围与路线图](#04x-冻结范围与路线图)
+
 ## 写入、索引与扩容选型表
 
 先选**哪一步完成后可以向调用方返回成功**，再选事件存放位置和读侧索引。每行是一套可直接采用的组合。
@@ -44,7 +59,7 @@ Entity.execute
 在业务项目中运行以下命令安装 Git 发行版。Cargo.lock 固定实际采用的提交。
 
 ```sh
-cargo add chrono-kameo-es --git https://github.com/ChronoAIProject/chrono-kameo-es --tag v0.4.0
+cargo add chrono-kameo-es --git https://github.com/ChronoAIProject/chrono-kameo-es --tag v0.4.1
 ```
 
 ```rust,ignore
@@ -139,6 +154,29 @@ mongosh --quiet "$MONGODB_URI" --eval 'EJSON.stringify(db.orderSummary.find().so
 命令输出 `Reconciled 2 orders`。查询返回 `first` 和 `missed`，两条文档的 `revision` 都是 `1`，`shipped` 都是 `true`。
 
 订单应用在 MongoDB 确认每次投影写入后继续，整轮完成才成功退出。中途退出或失败时，重新执行 `reconcile` 会从头扫描。已写入的文档保留，等版本或更低版本的投影无须替换它们。再次运行也能覆盖上一轮扫描期间新提交的订单。
+
+## 0.4.x 冻结范围与路线图
+
+本次审计以已发布的 `v0.4.0` 为基线，按首次运行、写入确认、故障恢复、查询重建和后端替换五个使用场景核对。事件溯源的通行做法包括按流做乐观并发控制、用快照缩短回放以及从事件重建最终一致的读模型。本仓有实际接入证据的应用是订单示例和模板 dev 的 ReplayGuard。生产流量、租户规模和延迟目标仍缺实测数据。[设计参照](https://learn.microsoft.com/en-us/azure/architecture/patterns/event-sourcing) · [基线四服务验收](https://github.com/ChronoAIProject/chrono-kameo-es/actions/runs/46921345721) · [模板接入与恢复验收](https://github.com/ChronoAIProject/chrono-app-template/pull/74)
+
+| 使用者要完成的事 | 0.4.x 提供的合同 | 验收与边界 |
+| --- | --- | --- |
+| 第一次执行命令 | 零参数订单示例通过 Kameo 调用内存实体。命名订单 `ship ID` 默认持久化。 | 内存演示每次启动都得到版本 1。持久模式缺数据库配置时返回错误。 |
+| 多副本竞争写入 | `Aggregate` 定义事件和状态转换，`Entity::open` 按预期版本提交，发生竞争时重新求值。 | 失败的状态转换不会追加，恢复后的 ReplayGuard 拒绝重复断言。决策函数须能安全地再次执行。 |
+| 控制异步确认与重投 | 单写者按流选择内存、Redis 或 Kafka 队列。入队后返回，`flush()` 等到持久追加和消费确认。 | 内存队列在进程退出时可能丢失待写数据。持久队列需满足各自的副本、保留和故障切换条件。 |
+| 修复缺失或乱序的查询结果 | `Journal::project` 按版本写 MongoDB 或 Elasticsearch，订单示例可用 `reconcile` 枚举并补投。 | 重跑可补回漏投订单，旧投影不能覆盖新版本。其他业务自行提供流枚举或任务投递。 |
+| 替换单个后端 | 实现 `EventStore` 和 `StateStore` 后用 `Journal(Stores { events, states })` 注入。队列通过 `write_behind_with_queue` 注入 `WriteQueue`。读侧向 `project` 传入 `ProjectionStore`。 | 适配器分别承担版本冲突与持久确认、快照单调性、FIFO 重投、投影版本比较。Kafka 和 Elasticsearch 分别通过同名小写 feature 启用。 |
+
+**冻结范围。** 0.4.x 补丁沿用现有公开 Rust 调用方式、默认 feature、各写入模式的成功时刻和 0.4 数据的读取合同。应用可固定 Git 标签并提交 Cargo.lock。补丁修复须覆盖原故障、旧数据恢复及受影响适配器。需要调用方修改代码、改变持久化默认值或迁移数据格式的提案进入下一条兼容性评估线。0.3.x 升级涉及 MongoDB 事件页时，先按照上方存储说明协调同流的读写进程。[Cargo 版本兼容约定](https://doc.rust-lang.org/cargo/reference/semver.html)
+
+| 阶段 | 交付对象与工作 | 完成条件 |
+| --- | --- | --- |
+| v0.4.1 稳定基线 | 首次使用者获得无参演示，持久化使用者可按 Git 标签锁版。 | 无服务的演示显示版本 1。命名订单误配时失败。落地检查和四服务合同通过，Cargo 版本、标签、Release 指向同一版。 |
+| 后续 0.4.x 维护 | 按实际故障回补修复。模板维护者可在升级依赖时复用现有 ReplayGuard 验收。 | 每个补丁能复现故障并在修复后通过。下游采用以实际锁定的提交和重启后仍拒绝重复断言的结果计。 |
+| 下一功能版本（候选 0.5） | 优先评估业务事件字段演进。由需要升级的应用提供一份旧快照、旧事件和期望状态，先试现有 Serde 和 `Aggregate::apply`。 | 旧快照与新旧事件混合回放得到预期状态，重建投影与权威状态一致。如需新公开接口，先用该应用验证。 |
+| 1.0 决策 | 在实际采用方完成一次版本升级、一次恢复演练后复核公共接口和运维条件。 | 记录所用存储、升级前后状态及投影版本、恢复耗时；由采用方的恢复目标决定是否满足发布条件。 |
+
+后两个阶段按采用证据推进，版本与日期待定。仓库工具升级另由维护事项跟踪。[本次冻结与发布记录](https://github.com/ChronoAIProject/chrono-kameo-es/issues/27)
 
 ## 部署与验收
 

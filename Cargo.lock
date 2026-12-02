@@ -188,7 +188,7 @@ dependencies = [
 
 [[package]]
 name = "chrono-kameo-es"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "async-trait",
  "kameo",

@@ -1,4 +1,4 @@
-//! Run with MONGODB_URI set. Commands and searchable fields are explicit application code.
+//! Run without arguments for an in-memory order. Persistent commands use MONGODB_URI.
 use chrono_kameo_es::{
     projection::MongoProjection, providers, queue, Aggregate, CommandError, Entity, Journal,
     StoreResult,
@@ -71,7 +71,8 @@ impl Message<Flush> for OrderActor {
 }
 
 async fn database() -> StoreResult<Database> {
-    let client = Client::with_uri_str(std::env::var("MONGODB_URI")?).await?;
+    let uri = std::env::var("MONGODB_URI").map_err(|error| format!("MONGODB_URI: {error}"))?;
+    let client = Client::with_uri_str(uri).await?;
     Ok(client
         .default_database()
         .ok_or("include a database in MONGODB_URI")?)
@@ -102,6 +103,10 @@ async fn ship(id: &str, settings: &HashMap<String, String>) -> StoreResult<()> {
         }
         Some(_) => return Err("choose memory, write_behind or durable".into()),
     };
+    ship_order(entity).await
+}
+
+async fn ship_order(entity: Entity<Order>) -> StoreResult<()> {
     let actor: ActorRef<OrderActor> = OrderActor::spawn(OrderActor(entity));
     println!(
         "Accepted revision {}",
@@ -181,22 +186,29 @@ async fn reconcile(db: &Database, settings: &HashMap<String, String>) -> StoreRe
 
 #[tokio::main]
 async fn main() -> StoreResult<()> {
+    run(std::env::args().skip(1)).await
+}
+
+async fn run(mut args: impl Iterator<Item = String>) -> StoreResult<()> {
+    let Some(command) = args.next() else {
+        println!("In-memory demo (state is discarded on exit)");
+        return ship_order(Entity::memory()).await;
+    };
     let settings = std::env::vars().collect();
-    let mut args = std::env::args().skip(1);
-    match (args.next().as_deref(), args.next().as_deref(), args.next()) {
-        (Some("ship"), Some(id), None) => ship(id, &settings).await?,
-        (Some("project"), Some(id), None) => {
+    match (command.as_str(), args.next().as_deref(), args.next()) {
+        ("ship", Some(id), None) => ship(id, &settings).await?,
+        ("project", Some(id), None) => {
             let db = database().await?;
             let journal = order_journal(&db, id, &settings)?;
             let target = order_projection(&db).await?;
             let revision = project_order(&journal, &target, id).await?;
             println!("Projected revision {revision}");
         }
-        (Some("reconcile"), None, None) => {
+        ("reconcile", None, None) => {
             let count = reconcile(&database().await?, &settings).await?;
             println!("Reconciled {count} orders");
         }
-        _ => return Err("usage: order ship|project ORDER_ID | order reconcile".into()),
+        _ => return Err("usage: order | order ship|project ORDER_ID | order reconcile".into()),
     }
     Ok(())
 }
@@ -206,6 +218,11 @@ mod tests {
     use super::*;
     use chrono_kameo_es::{projection::ProjectionStore, Record};
     use mongodb::bson::oid::ObjectId;
+
+    #[tokio::test]
+    async fn no_arguments_ship_an_in_memory_order() -> StoreResult<()> {
+        run(std::iter::empty()).await
+    }
 
     #[tokio::test]
     #[ignore = "requires TEST_MONGODB_URI and TEST_REDIS_URL"]
