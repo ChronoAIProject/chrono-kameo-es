@@ -325,7 +325,7 @@ async fn redis_unconfirmed_tail_cannot_advance_snapshot() -> StoreResult<()> {
             return Err("test Redis primary must use loopback TCP".into());
         };
         assert_eq!(host, "127.0.0.1");
-        let replica = ::redis::Client::open(replica_url)?;
+        let replica = ::redis::Client::open(replica_url.as_str())?;
         let ::redis::ConnectionAddr::Tcp(replica_host, replica_port) =
             replica.get_connection_info().addr()
         else {
@@ -384,8 +384,114 @@ async fn redis_unconfirmed_tail_cannot_advance_snapshot() -> StoreResult<()> {
         untrimmed.checkpoint::<Counter>(true).await?;
         assert!(untrimmed.0.events.read(0, 1).await?.is_empty());
         eprintln!("One AOF replica: exact event 2 confirmed once, queue drained, Mongo snapshot advanced to 2");
+        redis_queue_ack_loss_survives_promotion(&db, &redis_url, &replica_url).await?;
     }
     db.drop().await?;
+    Ok(())
+}
+
+async fn redis_queue_ack_loss_survives_promotion(
+    db: &mongodb::Database,
+    primary_url: &str,
+    replica_url: &str,
+) -> StoreResult<()> {
+    use crate::queue::{RedisQueue, WriteQueue};
+    use std::num::NonZeroUsize;
+
+    let journal = Journal::mongo(db, "queue-ack")?;
+    let name = ObjectId::new().to_hex();
+    let queue = Arc::new(RedisQueue::connect(primary_url, &name, 1).await?);
+    let mut current = journal.restore::<Counter>().await?.0;
+    assert!(journal.commit(&mut current, 7).await?);
+    let head = Record {
+        revision: 2,
+        payload: "8".into(),
+    };
+    queue.enqueue(head.clone()).await?;
+    let pending = queue.receive().await?.ok_or("missing queued event")?;
+    assert!(journal.commit(&mut current, 8).await?);
+
+    // Move replication to a loopback listener that provides no Redis service.
+    // The disconnected replica keeps the stream it already acknowledged.
+    let unavailable = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+    let replica = ::redis::Client::open(replica_url)?;
+    let mut conn = replica.get_multiplexed_async_connection().await?;
+    ::redis::cmd("REPLICAOF")
+        .arg("127.0.0.1")
+        .arg(unavailable.local_addr()?.port())
+        .query_async::<()>(&mut conn)
+        .await?;
+
+    let error = Entity::<Counter>::write_behind_with_queue(
+        journal.clone(),
+        NonZeroUsize::MIN,
+        true,
+        queue.clone(),
+    )
+    .await
+    .err()
+    .ok_or("queue deletion unexpectedly confirmed")?;
+    assert_eq!(
+        error.to_string(),
+        "Redis queue AOF acknowledgement unavailable"
+    );
+    assert!(queue.receive().await?.is_none());
+
+    let fresh = Arc::new(RedisQueue::connect(primary_url, &name, 1).await?);
+    let idle =
+        Entity::<Counter>::write_behind_with_queue(journal.clone(), NonZeroUsize::MIN, true, fresh)
+            .await?;
+    tokio::time::sleep(IDLE + std::time::Duration::from_secs(1)).await;
+    drop(idle);
+    assert_eq!(journal.0.states.load().await?.unwrap().revision, 2);
+    assert_eq!(
+        journal.0.events.read(0, 2).await?,
+        std::slice::from_ref(&head)
+    );
+    eprintln!("Primary XDEL visible without replica confirmation: idle cleanup retained event 2");
+
+    ::redis::cmd("REPLICAOF")
+        .arg("NO")
+        .arg("ONE")
+        .query_async::<()>(&mut conn)
+        .await?;
+    let promoted = Arc::new(RedisQueue::connect(replica_url, &name, 0).await?);
+    assert_eq!(promoted.receive().await?, Some(pending));
+    let mut recovered = Entity::<Counter>::write_behind_with_queue(
+        journal.clone(),
+        NonZeroUsize::MIN,
+        true,
+        promoted.clone(),
+    )
+    .await?;
+    assert_eq!(
+        recovered
+            .execute(|state| {
+                assert_eq!(state.0, 15);
+                Ok::<_, ()>(4)
+            })
+            .await
+            .unwrap(),
+        3
+    );
+    recovered.flush().await?;
+    assert!(promoted.receive().await?.is_none());
+    assert_eq!(
+        journal.0.events.read(1, 3).await?,
+        [
+            head,
+            Record {
+                revision: 3,
+                payload: "4".into(),
+            },
+        ]
+    );
+    tokio::time::sleep(IDLE + std::time::Duration::from_secs(1)).await;
+    drop(recovered);
+    assert!(journal.0.events.read(0, 3).await?.is_empty());
+    let (restored, snapshot) = journal.restore::<Counter>().await?;
+    assert_eq!((restored.revision, restored.state.0, snapshot), (3, 19, 3));
+    eprintln!("Promoted replica redelivered the original receipt: acknowledged once, then committed and compacted event 3");
     Ok(())
 }
 

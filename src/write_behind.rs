@@ -26,6 +26,9 @@ impl Writer {
             return Err("write queue too large".into());
         }
         let (mut current, _) = journal.restore::<A>().await?;
+        // An empty queue can hide an unconfirmed deletion on the broker primary.
+        // Keep the restored head until this owner confirms a queue acknowledgement.
+        let mut prune_through = current.revision.saturating_sub(1);
         // Recover both sides of the append/ack crash boundary before admitting commands.
         while let Some(delivery) = queue.receive().await? {
             let r = &delivery.record;
@@ -43,6 +46,7 @@ impl Writer {
                 current.revision = r.revision;
             }
             queue.acknowledge(&delivery).await?;
+            prune_through = r.revision;
         }
         let (tx, rx) = mpsc::channel(capacity.get());
         let (status, progress) = watch::channel(Ok(current.revision));
@@ -50,6 +54,7 @@ impl Writer {
             journal,
             queue.clone(),
             current.revision,
+            prune_through,
             rx,
             status,
             prune,
@@ -103,6 +108,7 @@ async fn run<A: Aggregate + Send + Sync>(
     journal: Journal,
     queue: Arc<dyn WriteQueue>,
     mut revision: i64,
+    mut prune_through: i64,
     mut rx: mpsc::Receiver<()>,
     status: watch::Sender<Result<i64, String>>,
     prune: bool,
@@ -113,7 +119,10 @@ async fn run<A: Aggregate + Send + Sync>(
             match tokio::time::timeout(delay, rx.recv()).await {
                 Ok(ticket) => ticket,
                 Err(_) => {
-                    idle = match journal.checkpoint_through::<A>(prune, Some(revision)).await {
+                    idle = match journal
+                        .checkpoint_through::<A>(prune, Some(prune_through))
+                        .await
+                    {
                         Ok(true) => Some(crate::IDLE),
                         Ok(false) => None,
                         Err(_) => Some(std::time::Duration::from_secs(30)),
@@ -142,6 +151,7 @@ async fn run<A: Aggregate + Send + Sync>(
         match result {
             Ok(next) => {
                 revision = next;
+                prune_through = next;
                 let _ = status.send_replace(Ok(next));
                 idle = Some(crate::IDLE);
             }

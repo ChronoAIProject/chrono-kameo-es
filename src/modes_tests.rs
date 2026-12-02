@@ -3,7 +3,7 @@ use std::{
     collections::HashMap,
     num::NonZeroUsize,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering},
         Mutex,
     },
 };
@@ -28,6 +28,8 @@ struct Gate {
     entered: Semaphore,
     permit: Semaphore,
     lose_next_confirmation: AtomicBool,
+    pruned_through: AtomicI64,
+    pruned: Semaphore,
 }
 #[async_trait]
 impl EventStore for Gate {
@@ -52,6 +54,7 @@ impl EventStore for Gate {
         Ok(true)
     }
     async fn read(&self, after: i64, through: i64) -> StoreResult<Vec<Record>> {
+        let after = after.max(self.pruned_through.load(Ordering::Relaxed));
         Ok(self
             .log
             .lock()
@@ -61,17 +64,21 @@ impl EventStore for Gate {
             .cloned()
             .collect())
     }
-    async fn prune(&self, _: i64) -> StoreResult<bool> {
+    async fn prune(&self, through: i64) -> StoreResult<bool> {
+        self.pruned_through.fetch_max(through, Ordering::Relaxed);
+        self.pruned.add_permits(1);
         Ok(false)
     }
 }
-struct Empty;
+#[derive(Default)]
+struct Snapshots(Mutex<Option<Record>>);
 #[async_trait]
-impl StateStore for Empty {
+impl StateStore for Snapshots {
     async fn load(&self) -> StoreResult<Option<Record>> {
-        Ok(None)
+        Ok(self.0.lock().unwrap().clone())
     }
-    async fn save(&self, _: &Record) -> StoreResult<()> {
+    async fn save(&self, snapshot: &Record) -> StoreResult<()> {
+        *self.0.lock().unwrap() = Some(snapshot.clone());
         Ok(())
     }
 }
@@ -82,12 +89,14 @@ fn setup() -> (Arc<Gate>, Journal) {
         entered: Semaphore::new(0),
         permit: Semaphore::new(0),
         lose_next_confirmation: AtomicBool::new(false),
+        pruned_through: AtomicI64::new(0),
+        pruned: Semaphore::new(0),
     });
     (
         gate.clone(),
         Journal(Stores {
             events: gate,
-            states: Arc::new(Empty),
+            states: Arc::new(Snapshots::default()),
         }),
     )
 }
@@ -432,6 +441,73 @@ async fn reopened_queue_recovers_both_sides_of_the_ack_boundary() {
         .unwrap();
     owner.flush().await.unwrap();
     assert_eq!(journal.restore::<Counter>().await.unwrap().0.state.0, 9);
+}
+
+#[tokio::test]
+async fn write_behind_idle_preserves_a_head_without_queue_acknowledgement() -> StoreResult<()> {
+    use crate::queue::{MemoryQueue, WriteQueue};
+
+    let (gate, journal) = setup();
+    let mut current = Versioned::<Counter>::default();
+    gate.permit.add_permits(2);
+    assert!(journal.commit(&mut current, 7).await?);
+    assert!(journal.commit(&mut current, 8).await?);
+    let head = Record {
+        revision: 2,
+        payload: "8".into(),
+    };
+
+    // The primary can show an empty queue after a failed replication acknowledgement.
+    let idle = Entity::<Counter>::write_behind(journal.clone(), NonZeroUsize::MIN, true).await?;
+    tokio::time::timeout(IDLE * 2, gate.pruned.acquire())
+        .await??
+        .forget();
+    drop(idle);
+    assert_eq!(journal.0.states.load().await?.unwrap().revision, 2);
+    assert_eq!(gate.read(0, 2).await?, std::slice::from_ref(&head));
+
+    let mismatched = Arc::new(MemoryQueue::new(NonZeroUsize::MIN));
+    mismatched
+        .enqueue(Record {
+            payload: "99".into(),
+            ..head.clone()
+        })
+        .await?;
+    let pending = mismatched.receive().await?;
+    let error = Entity::<Counter>::write_behind_with_queue(
+        journal.clone(),
+        NonZeroUsize::MIN,
+        true,
+        mismatched.clone(),
+    )
+    .await
+    .err()
+    .ok_or("mismatched redelivery accepted")?;
+    assert_eq!(
+        error.to_string(),
+        "redelivery does not match a confirmed event"
+    );
+    assert_eq!(mismatched.receive().await?, pending);
+
+    // The promoted replica can still hold the original, already appended delivery.
+    let promoted = Arc::new(MemoryQueue::new(NonZeroUsize::MIN));
+    promoted.enqueue(head).await?;
+    let recovered = Entity::<Counter>::write_behind_with_queue(
+        journal.clone(),
+        NonZeroUsize::MIN,
+        true,
+        promoted.clone(),
+    )
+    .await?;
+    recovered.flush().await?;
+    assert!(promoted.receive().await?.is_none());
+    tokio::time::timeout(IDLE * 2, gate.pruned.acquire())
+        .await??
+        .forget();
+    assert!(gate.read(0, 2).await?.is_empty());
+    let restored = journal.restore::<Counter>().await?.0;
+    assert_eq!((restored.revision, restored.state.0), (2, 15));
+    Ok(())
 }
 
 #[tokio::test]
