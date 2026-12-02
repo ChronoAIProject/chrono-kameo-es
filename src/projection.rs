@@ -67,19 +67,25 @@ pub mod elastic {
                 .map_err(|_| "invalid index URL")?
                 .pop_if_empty()
                 .extend(["_doc", id]);
-            let response = self
-                .http
-                .put(url)
-                .query(&[
-                    ("version", revision.to_string()),
-                    ("version_type", "external".into()),
-                ])
-                .json(&fields)
-                .send()
-                .await?;
+            url.query_pairs_mut()
+                .append_pair("version", &revision.to_string())
+                .append_pair("version_type", "external");
+            let response = self.http.put(url.clone()).json(&fields).send().await?;
+            if response.url() != &url {
+                return Err("Elasticsearch projection update followed a redirect".into());
+            }
             let status = response.status();
             if status.is_success() {
-                return Ok(());
+                let receipt: Value = response.json().await?;
+                if receipt["_id"].as_str() == Some(id)
+                    && receipt["_version"].as_i64() == Some(revision)
+                    && matches!(receipt["result"].as_str(), Some("created" | "updated"))
+                {
+                    return Ok(());
+                }
+                return Err(
+                    "Elasticsearch did not confirm the requested document and version".into(),
+                );
             }
             if status == StatusCode::CONFLICT {
                 let detail: Value = response.json().await?;

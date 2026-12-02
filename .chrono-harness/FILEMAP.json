@@ -744,6 +744,27 @@
       ]
     },
     {
+      "path": "src/recovery_policy.rs",
+      "owner": "kameo",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:kameo-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "src/recovery_policy.rs",
+            "operation": "verify.recovery-policy"
+          }
+        ]
+      }
+    },
+    {
       "path": "src/redis.rs",
       "owner": "kameo",
       "surface": "product",
@@ -800,6 +821,8 @@
     },
     "test:kameo-tests": {
       "operations": [
+        "prepare.storage-proof",
+        "verify.recovery-policy",
         "test.kameo"
       ],
       "timeout_seconds": 600,

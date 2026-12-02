@@ -120,6 +120,37 @@
             "--locked",
             "--all-features"
           ]
+        },
+        "prepare": {
+          "operation": "prepare.storage-proof",
+          "tool": "sh",
+          "argv": [
+            "-c",
+            "mkdir -p .chrono-harness/state/storage-proof/"
+          ]
+        },
+        "verify": {
+          "operation": "verify.recovery-policy",
+          "tool": "verus",
+          "argv": [
+            "--edition=2021",
+            "--crate-type=lib",
+            "--no-cheating",
+            "--no-external-by-default",
+            "--num-threads",
+            "2",
+            "--output-json",
+            "--compile",
+            "--emit=link=.chrono-harness/state/storage-proof/verify.recovery-policy.rlib,dep-info=.chrono-harness/state/storage-proof/verify.recovery-policy.rlib.d",
+            "src/recovery_policy.rs",
+            "-o",
+            ".chrono-harness/state/storage-proof/verify.recovery-policy.rlib",
+            "-Zchecksum-hash-algorithm=sha256"
+          ],
+          "output_contract": {
+            "version": "0.2026.04.24.f8e1704",
+            "commit": "f8e17045c4ac17a02e566b8997070f2eecc255be"
+          }
         }
       }
     },

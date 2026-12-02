@@ -34,6 +34,22 @@ select_tool() {
         *) dynamic=1 ;;
     esac
 }
+select_recipe() {
+    has_fixed=0
+    if [ -n "$fixed_pins" ] && grep -Fqx "[tools.\"http:$command\"]" "$fixed_pins"; then
+        has_fixed=1
+    fi
+    case "$dynamic:$has_fixed:${CHRONO_TOOL_CHANNEL+x}" in
+        0:0:) source=$config_dir/chrono-harness.toml ;;
+        0:0:x) source=$config_dir/chrono-harness.toml ;;
+        0:1:) source=$config_dir/chrono-harness.toml ;;
+        0:1:x) source=$config_dir/chrono-harness.toml ;;
+        1:0:) resolve_dynamic; source=$manifest ;;
+        1:0:x) resolve_dynamic; source=$manifest ;;
+        1:1:) source=$manifest ;;
+        1:1:x) resolve_dynamic; source=$manifest ;;
+    esac
+}
 select_platform() {
     case "$1" in
         Linux-x86_64) platform=linux-x64; asset=linux-x86_64; seed_sha=$2; other_platform=macos-arm64 ;;
@@ -75,7 +91,7 @@ publish_selection() {
 }
 
 if [ "${CHRONO_TOOL_CHANNEL+x}" = x ]; then validate_override "$CHRONO_TOOL_CHANNEL"; fi
-select_platform "$(uname -s)-$(uname -m)" 13cc8a4f0992f04c5f02da11933b433ad2772895cd161efc90b90be583bb32ac 705cf0996404485bd53c6d9622f0903a010c3e555c58852b1949c48d5a43b21a
+select_platform "$(uname -s)-$(uname -m)" a993a03da1855439a31a1b61574968953cb5637c3c03ba27a04e51a87c6032a4 b54fe6d0d63ee7b9607866c3d063074a7d1b27f81289992f8a8bae2a6a2bd762
 verify() {
     if command -v sha256sum >/dev/null 2>&1; then digest=$(sha256sum < "$1")
     else digest=$(shasum -a 256 < "$1"); fi
@@ -91,7 +107,9 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 manifest=$work/mise.toml
-: > "$manifest"
+fixed_pins=${CHRONO_CI_FIXED_PINS:-}
+if [ -n "${CHRONO_TOOL_CHANNEL+x}" ]; then fixed_pins=; fi
+if [ -n "$fixed_pins" ]; then cat "$fixed_pins" > "$manifest"; else : > "$manifest"; fi
 disabled=$(mise settings get disable_tools)
 legacy=$config_dir/zz-chrono-harness-resolved.toml
 projection=$config_dir/selected-chrono-harness.toml
@@ -151,7 +169,7 @@ resolve_dynamic() {
         downloads=$(mktemp -d "$temp_parent/chrono-install.XXXXXXXX")
         seed=$downloads/chrono-host-release
         curl --disable --proto '=https' --proto-redir '=https' --fail --silent --show-error --location \
-            "https://github.com/chrono-harness/chrono-harness-host-release/releases/download/v0.1.15/chrono-host-release-$asset?request=${downloads##*/}" -o "$seed"
+            "https://github.com/chrono-harness/chrono-harness-host-release/releases/download/v0.1.16-alpha.4/chrono-host-release-$asset?request=${downloads##*/}" -o "$seed"
         verify "$seed" "$seed_sha"
         chmod 700 "$seed"
     fi
@@ -192,12 +210,7 @@ set --
 : > "$work/checksums"
 while read -r command repository default_selector; do
     select_tool "$command" "$default_selector" || continue
-    if [ "$dynamic" = 0 ]; then
-        source=$config_dir/chrono-harness.toml
-    else
-        resolve_dynamic
-        source=$manifest
-    fi
+    select_recipe
     version=$(mise config get --file "$source" "tools.\"http:$command\".version")
     expected=$(mise config get --file "$source" "tools.\"http:$command\".platforms.$platform.checksum")
     if [ "$dynamic" = 1 ]; then

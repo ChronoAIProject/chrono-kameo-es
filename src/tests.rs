@@ -1037,13 +1037,88 @@ async fn elastic_projection_rejects_unfollowed_redirects() {
 
 #[cfg(feature = "elasticsearch")]
 #[tokio::test]
+async fn elastic_projection_rejects_a_followed_redirect() {
+    use crate::projection::{elastic::ElasticsearchProjection, ProjectionStore};
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+        net::TcpListener,
+    };
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let index = format!("http://{}/orders", listener.local_addr().unwrap());
+    let server = async {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(&mut socket);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        assert!(line.starts_with("PUT /orders/_doc/one?"));
+        let mut length = 0;
+        loop {
+            line.clear();
+            if reader.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':') {
+                if name.eq_ignore_ascii_case("content-length") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+        }
+        reader.read_exact(&mut vec![0; length]).await.unwrap();
+        socket
+            .write_all(
+                b"HTTP/1.1 303 See Other\r\nLocation: /status\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        socket.shutdown().await.unwrap();
+
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(&mut socket);
+        line.clear();
+        reader.read_line(&mut line).await.unwrap();
+        assert_eq!(line, "GET /status HTTP/1.1\r\n");
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK")
+            .await
+            .unwrap();
+    };
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let view = ElasticsearchProjection::new(client, index.parse().unwrap()).unwrap();
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(
+            view.put("one", 2, serde_json::json!({"title":"redirected"})),
+            server
+        )
+    })
+    .await
+    .unwrap();
+    assert!(result.unwrap_err().to_string().contains("redirect"));
+}
+
+#[cfg(feature = "elasticsearch")]
+#[tokio::test]
 async fn elastic_projection_accepts_success_and_exact_version_conflict() {
     use reqwest::StatusCode;
 
     for status in [StatusCode::OK, StatusCode::CREATED] {
-        put_with_mock_elastic_response(status, "", "{}")
+        put_with_mock_elastic_response(
+            status,
+            "",
+            r#"{"_id":"one","_version":2,"result":"updated"}"#,
+        )
+        .await
+        .unwrap();
+    }
+    for receipt in [
+        "{}",
+        r#"{"_id":"another","_version":2,"result":"updated"}"#,
+        r#"{"_id":"one","_version":1,"result":"updated"}"#,
+        r#"{"_id":"one","_version":2,"found":true}"#,
+    ] {
+        assert!(put_with_mock_elastic_response(StatusCode::OK, "", receipt)
             .await
-            .unwrap();
+            .is_err());
     }
     let version_conflict = r#"{"error":{"type":"version_conflict_engine_exception"}}"#;
     put_with_mock_elastic_response(StatusCode::CONFLICT, "", version_conflict)
@@ -1125,6 +1200,62 @@ impl Aggregate for PayloadBytes {
         self.0 += payload.len();
         Ok(())
     }
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_MONGODB_URI and TEST_REDIS_URL"]
+async fn oversized_write_behind_keeps_redis_queue_and_mongo_journal_usable() -> StoreResult<()> {
+    use crate::queue::{RedisQueue, WriteQueue};
+    use std::num::NonZeroUsize;
+    let client = mongodb::Client::with_uri_str(std::env::var("TEST_MONGODB_URI")?).await?;
+    let name = format!("test_admission_{}", ObjectId::new());
+    let db = client.database(&name);
+    let journal = Journal::mongo(&db, "bounded")?;
+    let queue = Arc::new(RedisQueue::connect(&std::env::var("TEST_REDIS_URL")?, &name, 0).await?);
+    let mut writer = Entity::<PayloadBytes>::write_behind_with_queue(
+        journal.clone(),
+        NonZeroUsize::MIN,
+        false,
+        queue.clone(),
+    )
+    .await?;
+    let max = mongo_event_max_payload_bytes("bounded").unwrap();
+    let error = writer
+        .execute(|_| Ok::<_, ()>("x".repeat(max - 1)))
+        .await
+        .unwrap_err();
+    let CommandError::Unavailable(error) = error else {
+        panic!("expected a storage limit")
+    };
+    let large = error.downcast_ref::<MongoEventTooLarge>().unwrap();
+    assert_eq!(
+        (large.payload_bytes, large.max_payload_bytes),
+        (max + 1, Some(max))
+    );
+    assert!(queue.receive().await?.is_none());
+    assert_eq!(journal.0.events.head().await?, 0);
+    assert_eq!(
+        writer
+            .execute(|state| {
+                assert_eq!(state.0, 0);
+                Ok::<_, ()>("ok".to_string())
+            })
+            .await?,
+        1
+    );
+    writer.flush().await?;
+    drop(writer);
+    let reopened = Entity::<PayloadBytes>::write_behind_with_queue(
+        journal.clone(),
+        NonZeroUsize::MIN,
+        false,
+        queue,
+    )
+    .await?;
+    reopened.flush().await?;
+    assert_eq!(journal.restore::<PayloadBytes>().await?.0.state.0, 2);
+    db.drop().await?;
+    Ok(())
 }
 
 #[tokio::test]

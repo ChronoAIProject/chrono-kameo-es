@@ -128,9 +128,7 @@ pub fn mongo_event_max_payload_bytes(stream: &str) -> Option<usize> {
             .expect("valid MongoDB head")
             .len()
     });
-    BSON_DOCUMENT_LIMIT
-        .checked_sub(*HEAD_OVERHEAD)?
-        .checked_sub(stream.len())
+    crate::recovery_policy::payload_limit(BSON_DOCUMENT_LIMIT, *HEAD_OVERHEAD, stream.len())
 }
 
 fn legacy_id(stream: &str, bucket: i64) -> Document {
@@ -251,7 +249,7 @@ impl EventStore for MongoEventStore {
         })
     }
 
-    async fn append(&self, expected: i64, payload: &str) -> StoreResult<bool> {
+    fn validate_payload(&self, payload: &str) -> StoreResult<()> {
         let max_payload_bytes = mongo_event_max_payload_bytes(&self.stream);
         if max_payload_bytes.is_none_or(|max| payload.len() > max) {
             return Err(MongoEventTooLarge {
@@ -260,6 +258,11 @@ impl EventStore for MongoEventStore {
             }
             .into());
         }
+        Ok(())
+    }
+
+    async fn append(&self, expected: i64, payload: &str) -> StoreResult<bool> {
+        self.validate_payload(payload)?;
         let revision = expected.checked_add(1).ok_or("stream exhausted")?;
         let entry = event(revision, payload);
         let mut head = self.head_id();
