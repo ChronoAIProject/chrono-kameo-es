@@ -6,10 +6,44 @@
     "setup",
     "setup-proof",
     "kameo",
-    "kameo-tests"
+    "kameo-tests",
+    "contract-selection",
+    "contract-selection-tests"
   ],
   "projects": [],
   "scripts": [
+    {
+      "id": "contract-selection",
+      "path": ".chrono-harness/ci/contract-selection.py",
+      "language": "python",
+      "test_script": "contract-selection-tests",
+      "actions": {
+        "execute": {
+          "operation": "select.contracts",
+          "tool": "python3",
+          "argv": [
+            "-B",
+            ".chrono-harness/ci/contract-selection.py"
+          ]
+        }
+      }
+    },
+    {
+      "id": "contract-selection-tests",
+      "path": ".chrono-harness/ci/test_contract_selection.py",
+      "language": "python",
+      "tests_for": "contract-selection",
+      "actions": {
+        "execute": {
+          "operation": "test.contract-selection",
+          "tool": "python3",
+          "argv": [
+            "-B",
+            ".chrono-harness/ci/test_contract_selection.py"
+          ]
+        }
+      }
+    },
     {
       "id": "setup",
       "language": "sh",

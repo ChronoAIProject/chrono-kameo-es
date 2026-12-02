@@ -209,6 +209,15 @@
         "--version"
       ],
       "expected_version": null
+    },
+    {
+      "id": "python3",
+      "program": "python3",
+      "resolution": "PATH-once",
+      "version_argv": [
+        "--version"
+      ],
+      "expected_version": null
     }
   ],
   "semantic_fields": [],
