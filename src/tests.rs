@@ -782,6 +782,121 @@ async fn mongo_index_can_rebuild_after_compaction_and_ignore_late_updates() {
 }
 
 #[cfg(feature = "elasticsearch")]
+async fn put_with_mock_elastic_response(
+    status: reqwest::StatusCode,
+    headers: &str,
+    body: &str,
+) -> StoreResult<()> {
+    use crate::projection::{elastic::ElasticsearchProjection, ProjectionStore};
+    use std::time::Duration;
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+        net::TcpListener,
+    };
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let url = format!("http://{}/orders", listener.local_addr().unwrap());
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let view = ElasticsearchProjection::new(client, url.parse().unwrap()).unwrap();
+    let serve = async {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(&mut socket);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        assert_eq!(
+            line,
+            "PUT /orders/_doc/one?version=2&version_type=external HTTP/1.1\r\n"
+        );
+        let mut content_length = None;
+        loop {
+            line.clear();
+            assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+            let (name, value) = line.split_once(':').unwrap();
+            if name.eq_ignore_ascii_case("content-length") {
+                content_length = Some(value.trim().parse().unwrap());
+            }
+        }
+        let mut request_body = vec![0; content_length.unwrap()];
+        reader.read_exact(&mut request_body).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&request_body).unwrap(),
+            serde_json::json!({"title":"blue jacket","revision":2})
+        );
+        let response = format!(
+            "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{headers}\r\n{body}",
+            body.len()
+        );
+        socket.write_all(response.as_bytes()).await.unwrap();
+        socket.shutdown().await.unwrap();
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            view.put("one", 2, serde_json::json!({"title":"blue jacket"})),
+            serve
+        )
+    })
+    .await
+    .expect("projection client and mock server should finish");
+    result
+}
+
+#[cfg(feature = "elasticsearch")]
+#[tokio::test]
+async fn elastic_projection_rejects_unfollowed_redirects() {
+    use reqwest::StatusCode;
+
+    for status in [StatusCode::FOUND, StatusCode::TEMPORARY_REDIRECT] {
+        let error = put_with_mock_elastic_response(status, "Location: /other-index\r\n", "")
+            .await
+            .expect_err("an unfollowed redirect must fail the write");
+        assert!(error
+            .to_string()
+            .contains(&format!("HTTP {}", status.as_u16())));
+    }
+}
+
+#[cfg(feature = "elasticsearch")]
+#[tokio::test]
+async fn elastic_projection_accepts_success_and_exact_version_conflict() {
+    use reqwest::StatusCode;
+
+    for status in [StatusCode::OK, StatusCode::CREATED] {
+        put_with_mock_elastic_response(status, "", "{}")
+            .await
+            .unwrap();
+    }
+    let version_conflict = r#"{"error":{"type":"version_conflict_engine_exception"}}"#;
+    put_with_mock_elastic_response(StatusCode::CONFLICT, "", version_conflict)
+        .await
+        .unwrap();
+    for body in [
+        r#"{"error":{"type":"version_conflict_engine_exception_extra"}}"#,
+        "invalid JSON",
+    ] {
+        assert!(
+            put_with_mock_elastic_response(StatusCode::CONFLICT, "", body)
+                .await
+                .is_err()
+        );
+    }
+    let error =
+        put_with_mock_elastic_response(StatusCode::INTERNAL_SERVER_ERROR, "", version_conflict)
+            .await
+            .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<reqwest::Error>().unwrap().status(),
+        Some(StatusCode::INTERNAL_SERVER_ERROR)
+    );
+}
+
+#[cfg(feature = "elasticsearch")]
 #[tokio::test]
 #[ignore = "requires TEST_ELASTICSEARCH_URL"]
 async fn elastic_index_supports_search_and_ignores_stale_revisions() {
