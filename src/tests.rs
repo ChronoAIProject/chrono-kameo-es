@@ -395,24 +395,63 @@ async fn redis_queue_ack_loss_survives_promotion(
     primary_url: &str,
     replica_url: &str,
 ) -> StoreResult<()> {
-    use crate::queue::{RedisQueue, WriteQueue};
+    use crate::queue::{Delivery, RedisQueue, WriteQueue};
     use std::num::NonZeroUsize;
+    use std::time::Duration;
+    use tokio::sync::Semaphore;
+
+    // Hold the live writer between its first durable append and XDEL while
+    // two more commands enter the queue and the replica is disconnected.
+    struct PauseAck {
+        queue: Arc<RedisQueue>,
+        ready: Semaphore,
+        resume: Semaphore,
+    }
+    #[async_trait]
+    impl WriteQueue for PauseAck {
+        async fn enqueue(&self, record: Record) -> StoreResult<()> {
+            self.queue.enqueue(record).await
+        }
+        async fn receive(&self) -> StoreResult<Option<Delivery>> {
+            self.queue.receive().await
+        }
+        async fn receive_for_recovery(&self) -> StoreResult<Option<Delivery>> {
+            self.queue.receive_for_recovery().await
+        }
+        async fn acknowledge(&self, delivery: &Delivery) -> StoreResult<()> {
+            self.ready.add_permits(1);
+            self.resume.acquire().await?.forget();
+            self.queue.acknowledge(delivery).await
+        }
+    }
 
     let journal = Journal::mongo(db, "queue-ack")?;
     let name = ObjectId::new().to_hex();
     let queue = Arc::new(RedisQueue::connect(primary_url, &name, 1).await?);
     let mut current = journal.restore::<Counter>().await?.0;
     assert!(journal.commit(&mut current, 7).await?);
-    let head = Record {
-        revision: 2,
-        payload: "8".into(),
-    };
-    queue.enqueue(head.clone()).await?;
-    let pending = queue.receive().await?.ok_or("missing queued event")?;
-    assert!(journal.commit(&mut current, 8).await?);
+    let paused = Arc::new(PauseAck {
+        queue: queue.clone(),
+        ready: Semaphore::new(0),
+        resume: Semaphore::new(0),
+    });
+    let mut live = Entity::<Counter>::write_behind_with_queue(
+        journal.clone(),
+        NonZeroUsize::new(3).unwrap(),
+        true,
+        paused.clone(),
+    )
+    .await?;
+    for (revision, increment) in [(2, 8), (3, 4), (4, 13)] {
+        assert_eq!(live.execute(|_| Ok::<_, ()>(increment)).await?, revision);
+    }
+    tokio::time::timeout(Duration::from_secs(10), paused.ready.acquire())
+        .await??
+        .forget();
+    let first = queue.receive().await?.ok_or("first receipt missing")?;
 
-    // Move replication to a loopback listener that provides no Redis service.
-    // The disconnected replica keeps the stream it already acknowledged.
+    // Connect the replica to a listener with no Redis service. It retains
+    // the three receipts it confirmed before the outage.
     let unavailable = std::net::TcpListener::bind(("127.0.0.1", 0))?;
     let replica = ::redis::Client::open(replica_url)?;
     let mut conn = replica.get_multiplexed_async_connection().await?;
@@ -422,33 +461,62 @@ async fn redis_queue_ack_loss_survives_promotion(
         .query_async::<()>(&mut conn)
         .await?;
 
-    let error = Entity::<Counter>::write_behind_with_queue(
-        journal.clone(),
-        NonZeroUsize::MIN,
-        true,
-        queue.clone(),
-    )
-    .await
-    .err()
-    .ok_or("queue deletion unexpectedly confirmed")?;
-    assert_eq!(
-        error.to_string(),
-        "Redis queue AOF acknowledgement unavailable"
-    );
-    assert!(queue.receive().await?.is_none());
-
-    let fresh = Arc::new(RedisQueue::connect(primary_url, &name, 1).await?);
-    let idle =
+    let ack_error = "Redis queue AOF acknowledgement unavailable";
+    paused.resume.add_permits(1);
+    assert_eq!(live.flush().await.unwrap_err().to_string(), ack_error);
+    drop(live);
+    assert_eq!(queue.receive().await?.unwrap().record.revision, 3);
+    let reopen = || async {
+        let fresh = Arc::new(RedisQueue::connect(primary_url, &name, 1).await?);
         Entity::<Counter>::write_behind_with_queue(journal.clone(), NonZeroUsize::MIN, true, fresh)
-            .await?;
-    tokio::time::sleep(IDLE + std::time::Duration::from_secs(1)).await;
-    drop(idle);
-    assert_eq!(journal.0.states.load().await?.unwrap().revision, 2);
+            .await
+    };
+    let error = reopen()
+        .await
+        .err()
+        .ok_or("later receipt opened during outage")?;
+    assert_eq!(error.to_string(), ack_error);
+    assert_eq!(journal.0.events.head().await?, 2);
+    Journal::mongo(db, "queue-ack")?
+        .checkpoint::<Counter>(true)
+        .await?;
     assert_eq!(
         journal.0.events.read(0, 2).await?,
-        std::slice::from_ref(&head)
+        std::slice::from_ref(&first.record)
     );
-    eprintln!("Primary XDEL visible without replica confirmation: idle cleanup retained event 2");
+    eprintln!("Live XDEL was visible without replica confirmation. Reopen with a pending backlog stopped at head 2, and independent cleanup retained its exact event.");
+
+    // Model an older writer that reopened twice during this same outage.
+    // Both appends reach MongoDB and both deletions are visible on Redis.
+    let mut expected = vec![first.record.clone()];
+    for revision in 3..=4 {
+        let legacy = RedisQueue::connect(primary_url, &name, 1).await?;
+        let delivery = legacy.receive().await?.ok_or("legacy receipt missing")?;
+        assert_eq!(delivery.record.revision, revision);
+        assert!(
+            journal
+                .0
+                .events
+                .append(revision - 1, &delivery.record.payload)
+                .await?
+        );
+        assert_eq!(
+            legacy.acknowledge(&delivery).await.unwrap_err().to_string(),
+            ack_error
+        );
+        expected.push(delivery.record);
+    }
+    assert!(queue.receive().await?.is_none());
+    let error = reopen()
+        .await
+        .err()
+        .ok_or("empty queue opened during outage")?;
+    assert_eq!(error.to_string(), ack_error);
+    // During upgrade, allow snapshots while queue-independent pruning
+    // stays paused until the original queue is recovered.
+    journal.checkpoint::<Counter>(false).await?;
+    assert_eq!(journal.0.events.read(0, 4).await?, expected);
+    eprintln!("Two further ambiguous legacy deletions left the primary empty. The repaired open still required durability confirmation.");
 
     ::redis::cmd("REPLICAOF")
         .arg("NO")
@@ -456,7 +524,12 @@ async fn redis_queue_ack_loss_survives_promotion(
         .query_async::<()>(&mut conn)
         .await?;
     let promoted = Arc::new(RedisQueue::connect(replica_url, &name, 0).await?);
-    assert_eq!(promoted.receive().await?, Some(pending));
+    let pending: usize = ::redis::cmd("XLEN")
+        .arg(format!("chrono:write-queue:v1:{name}"))
+        .query_async(&mut conn)
+        .await?;
+    assert_eq!(pending, expected.len());
+    assert_eq!(promoted.receive().await?, Some(first));
     let mut recovered = Entity::<Counter>::write_behind_with_queue(
         journal.clone(),
         NonZeroUsize::MIN,
@@ -467,31 +540,25 @@ async fn redis_queue_ack_loss_survives_promotion(
     assert_eq!(
         recovered
             .execute(|state| {
-                assert_eq!(state.0, 15);
-                Ok::<_, ()>(4)
+                assert_eq!(state.0, 32);
+                Ok::<_, ()>(2)
             })
-            .await
-            .unwrap(),
-        3
+            .await?,
+        5
     );
     recovered.flush().await?;
     assert!(promoted.receive().await?.is_none());
-    assert_eq!(
-        journal.0.events.read(1, 3).await?,
-        [
-            head,
-            Record {
-                revision: 3,
-                payload: "4".into(),
-            },
-        ]
-    );
-    tokio::time::sleep(IDLE + std::time::Duration::from_secs(1)).await;
+    expected.push(Record {
+        revision: 5,
+        payload: "2".into(),
+    });
+    assert_eq!(journal.0.events.read(0, 5).await?, expected);
+    tokio::time::sleep(IDLE + Duration::from_secs(1)).await;
     drop(recovered);
-    assert!(journal.0.events.read(0, 3).await?.is_empty());
+    assert!(journal.0.events.read(0, 5).await?.is_empty());
     let (restored, snapshot) = journal.restore::<Counter>().await?;
-    assert_eq!((restored.revision, restored.state.0, snapshot), (3, 19, 3));
-    eprintln!("Promoted replica redelivered the original receipt: acknowledged once, then committed and compacted event 3");
+    assert_eq!((restored.revision, restored.state.0, snapshot), (5, 34, 5));
+    eprintln!("Promoted replica redelivered all three receipts. Exact log payloads were verified before acknowledgement, event 5 was appended once, and idle cleanup preserved state 34.");
     Ok(())
 }
 

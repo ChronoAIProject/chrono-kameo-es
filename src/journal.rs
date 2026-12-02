@@ -169,8 +169,12 @@ impl Journal {
         Ok(true)
     }
 
-    /// Save a durable snapshot. Standalone cleanup keeps its last event for
-    /// a FIFO writer that appended it but may still owe a consumption ACK.
+    /// Save a durable snapshot. Standalone cleanup keeps the head event for
+    /// a FIFO writer that may still owe its consumption ACK. A queue used on
+    /// this stream must establish the consumption guarantees of
+    /// [`WriteQueue::receive_for_recovery`](crate::queue::WriteQueue::receive_for_recovery).
+    /// Before pruning after an upgrade, drain any backlog left by an older
+    /// writer that may have advanced past unconfirmed deletions.
     /// A true result means there is more eligible log to remove.
     pub async fn checkpoint<A: Aggregate>(&self, prune: bool) -> StoreResult<bool> {
         self.checkpoint_through::<A>(prune, None).await
