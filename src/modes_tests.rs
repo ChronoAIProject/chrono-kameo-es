@@ -1,5 +1,6 @@
 use crate::*;
 use std::{
+    cell::Cell,
     collections::HashMap,
     num::NonZeroUsize,
     sync::{
@@ -22,20 +23,42 @@ impl Aggregate for Counter {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum EventCall {
+    Head,
+    Append(i64),
+    Read(i64, i64),
+}
+
 struct Gate {
     log: Mutex<Vec<Record>>,
     head_calls: AtomicUsize,
     entered: Semaphore,
     permit: Semaphore,
     lose_next_confirmation: AtomicBool,
+    calls: Mutex<Vec<EventCall>>,
+    fail_head: AtomicBool,
+    fail_read: AtomicBool,
 }
+
+impl Gate {
+    fn calls(&self) -> Vec<EventCall> {
+        std::mem::take(&mut *self.calls.lock().unwrap())
+    }
+}
+
 #[async_trait]
 impl EventStore for Gate {
     async fn head(&self) -> StoreResult<i64> {
         self.head_calls.fetch_add(1, Ordering::Relaxed);
+        self.calls.lock().unwrap().push(EventCall::Head);
+        if self.fail_head.load(Ordering::Relaxed) {
+            return Err("cannot read event head".into());
+        }
         Ok(self.log.lock().unwrap().len() as i64)
     }
     async fn append(&self, expected: i64, value: &str) -> StoreResult<bool> {
+        self.calls.lock().unwrap().push(EventCall::Append(expected));
         self.entered.add_permits(1);
         self.permit.acquire().await.map_err(|_| "offline")?.forget();
         let mut log = self.log.lock().unwrap();
@@ -52,6 +75,13 @@ impl EventStore for Gate {
         Ok(true)
     }
     async fn read(&self, after: i64, through: i64) -> StoreResult<Vec<Record>> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(EventCall::Read(after, through));
+        if self.fail_read.load(Ordering::Relaxed) {
+            return Err("cannot read event page".into());
+        }
         Ok(self
             .log
             .lock()
@@ -60,6 +90,10 @@ impl EventStore for Gate {
             .filter(|r| r.revision > after && r.revision <= through)
             .cloned()
             .collect())
+    }
+    async fn read_for_replay(&self, after: i64, through: i64) -> StoreResult<Vec<Record>> {
+        // Appended records in this store are immediately durable.
+        self.read(after, through).await
     }
     async fn prune(&self, _: i64) -> StoreResult<bool> {
         Ok(false)
@@ -82,6 +116,9 @@ fn setup() -> (Arc<Gate>, Journal) {
         entered: Semaphore::new(0),
         permit: Semaphore::new(0),
         lose_next_confirmation: AtomicBool::new(false),
+        calls: Mutex::default(),
+        fail_head: AtomicBool::new(false),
+        fail_read: AtomicBool::new(false),
     });
     (
         gate.clone(),
@@ -309,6 +346,122 @@ async fn durable_replay_identifies_and_preserves_a_legacy_bad_record() {
     assert_eq!((restored.revision, restored.state.0), (3, 7));
     assert_eq!(recovery.read(0, 3).await.unwrap(), original);
     assert_eq!(gate.read(0, 3).await.unwrap(), original);
+}
+
+#[tokio::test]
+async fn durable_replica_reconsiders_rejection_after_another_commit() {
+    use EventCall::{Append, Head, Read};
+    let (gate, journal) = setup();
+    let mut a = Entity::<Counter>::open(journal.clone(), false);
+    let mut b = Entity::<Counter>::open(journal, false);
+    gate.permit.add_permits(3);
+    assert_eq!(a.execute(|_| Ok::<_, ()>(0)).await.unwrap(), 1);
+    assert_eq!(b.execute(|_| Ok::<_, ()>(1)).await.unwrap(), 2);
+    gate.calls();
+
+    let result = a
+        .execute(|counter| {
+            if counter.0 == 1 {
+                Ok(2)
+            } else {
+                Err("requires count 1")
+            }
+        })
+        .await;
+    assert!(matches!(result, Ok(3)), "{result:?}");
+    assert_eq!(gate.calls(), [Head, Read(1, 2), Append(2)]);
+    assert_eq!(gate.head().await.unwrap(), 3);
+}
+
+#[tokio::test]
+async fn durable_warm_commands_use_one_store_call_on_either_stable_path() {
+    let (gate, journal) = setup();
+    let mut entity = Entity::<Counter>::open(journal, false);
+    gate.permit.add_permits(2);
+    assert_eq!(entity.execute(|_| Ok::<_, ()>(3)).await.unwrap(), 1);
+    gate.calls();
+
+    assert_eq!(entity.execute(|_| Ok::<_, ()>(1)).await.unwrap(), 2);
+    assert_eq!(gate.calls(), [EventCall::Append(1)]);
+
+    let result = entity
+        .execute(|counter| {
+            assert_eq!(counter.0, 4);
+            Err("requires count 0")
+        })
+        .await;
+    assert!(matches!(
+        result,
+        Err(CommandError::Rejected("requires count 0"))
+    ));
+    assert_eq!(gate.calls(), [EventCall::Head]);
+}
+
+#[tokio::test]
+async fn durable_rejection_propagates_store_errors() {
+    for (fail_head, expected) in [
+        (true, "cannot read event head"),
+        (false, "cannot read event page"),
+    ] {
+        let (gate, journal) = setup();
+        let mut a = Entity::<Counter>::open(journal.clone(), false);
+        let mut b = Entity::<Counter>::open(journal, false);
+        gate.permit.add_permits(2);
+        assert_eq!(a.execute(|_| Ok::<_, ()>(0)).await.unwrap(), 1);
+        assert_eq!(b.execute(|_| Ok::<_, ()>(1)).await.unwrap(), 2);
+        gate.fail_head.store(fail_head, Ordering::Relaxed);
+        gate.fail_read.store(!fail_head, Ordering::Relaxed);
+
+        let result = a.execute(|_| Err("no claim")).await;
+        assert!(
+            matches!(result, Err(CommandError::Unavailable(error)) if error.to_string() == expected)
+        );
+    }
+}
+
+#[tokio::test]
+async fn durable_commands_bound_retries_when_every_decision_loses_to_a_writer() {
+    use EventCall::{Append, Head, Read};
+    for accept in [false, true] {
+        let (gate, journal) = setup();
+        let mut entity = Entity::<Counter>::open(journal, false);
+        gate.permit.add_permits(9);
+        assert_eq!(entity.execute(|_| Ok::<_, ()>(0)).await.unwrap(), 1);
+        gate.calls();
+        let decisions = Cell::new(0);
+
+        let result = entity
+            .execute(|counter| {
+                let decision = decisions.get() + 1;
+                assert!(decision <= 8, "too many decisions under contention");
+                assert_eq!(counter.0, decision - 1);
+                decisions.set(decision);
+                // Interleave a competing commit before the append or head check.
+                gate.log.lock().unwrap().push(Record {
+                    revision: decision + 1,
+                    payload: "1".into(),
+                });
+                if accept {
+                    Ok(10)
+                } else {
+                    Err("stale rejection")
+                }
+            })
+            .await;
+        assert!(
+            matches!(result, Err(CommandError::Unavailable(error)) if error.to_string() == "stream contention")
+        );
+        assert_eq!(decisions.get(), 8);
+        let mut expected = Vec::new();
+        for revision in 1..=8 {
+            if accept {
+                expected.push(Append(revision));
+            }
+            expected.extend([Head, Read(revision, revision + 1)]);
+        }
+        assert_eq!(gate.calls(), expected);
+        assert_eq!(gate.head().await.unwrap(), 9);
+    }
 }
 
 #[tokio::test]

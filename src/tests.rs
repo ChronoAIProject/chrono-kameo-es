@@ -1,5 +1,6 @@
 use super::*;
 use mongodb::bson::{doc, oid::ObjectId};
+use std::{collections::VecDeque, sync::Mutex};
 
 #[derive(Serialize, Deserialize, Default)]
 struct Counter(i64);
@@ -9,6 +10,362 @@ impl Aggregate for Counter {
         self.0 += increment;
         Ok(())
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RecoveryCall {
+    Load,
+    Head,
+    Read(i64, i64),
+}
+
+struct Compaction {
+    read_after: i64,
+    snapshot_revision: i64,
+    prune_through: i64,
+}
+
+struct RecoveryLog {
+    head: i64,
+    snapshot: Option<Record>,
+    records: Vec<Record>,
+    compactions: VecDeque<Compaction>,
+    calls: Vec<RecoveryCall>,
+    page_size: usize,
+}
+
+impl RecoveryLog {
+    fn journal(self) -> (Arc<Mutex<Self>>, Journal) {
+        let store = Arc::new(Mutex::new(self));
+        let journal = Journal(Stores {
+            events: store.clone(),
+            states: store.clone(),
+        });
+        (store, journal)
+    }
+}
+
+#[async_trait]
+impl EventStore for Mutex<RecoveryLog> {
+    async fn head(&self) -> StoreResult<i64> {
+        let mut store = self.lock().unwrap();
+        store.calls.push(RecoveryCall::Head);
+        Ok(store.head)
+    }
+
+    async fn append(&self, _: i64, _: &str) -> StoreResult<bool> {
+        panic!("unexpected append during recovery")
+    }
+
+    async fn read(&self, after: i64, through: i64) -> StoreResult<Vec<Record>> {
+        let mut store = self.lock().unwrap();
+        store.calls.push(RecoveryCall::Read(after, through));
+        if let Some(step) = store
+            .compactions
+            .pop_front_if(|step| step.read_after == after)
+        {
+            // Another writer saves durably before trimming its covered events.
+            store.snapshot = Some(counter_snapshot(step.snapshot_revision));
+            store.records.retain(|r| r.revision > step.prune_through);
+        }
+        Ok(store
+            .records
+            .iter()
+            .filter(|r| r.revision > after && r.revision <= through)
+            .take(store.page_size)
+            .cloned()
+            .collect())
+    }
+
+    async fn read_for_replay(&self, after: i64, through: i64) -> StoreResult<Vec<Record>> {
+        // This fixture models a log whose visible records are already durable.
+        self.read(after, through).await
+    }
+
+    async fn prune(&self, _: i64) -> StoreResult<bool> {
+        panic!("unexpected prune during recovery")
+    }
+}
+
+#[async_trait]
+impl StateStore for Mutex<RecoveryLog> {
+    async fn load(&self) -> StoreResult<Option<Record>> {
+        let mut store = self.lock().unwrap();
+        store.calls.push(RecoveryCall::Load);
+        Ok(store.snapshot.clone())
+    }
+
+    async fn save(&self, _: &Record) -> StoreResult<()> {
+        panic!("unexpected snapshot write during recovery")
+    }
+}
+
+fn counter_snapshot(revision: i64) -> Record {
+    Record {
+        revision,
+        payload: revision.to_string(),
+    }
+}
+
+fn recovery_log(head: i64) -> RecoveryLog {
+    RecoveryLog {
+        head,
+        snapshot: None,
+        records: (1..=head)
+            .map(|revision| Record {
+                revision,
+                payload: "1".into(),
+            })
+            .collect(),
+        compactions: Default::default(),
+        calls: Vec::new(),
+        page_size: PAGE,
+    }
+}
+
+#[tokio::test]
+async fn restore_reloads_a_snapshot_that_covers_concurrent_pruning() {
+    use RecoveryCall::{Head, Load, Read};
+    let mut log = recovery_log(2);
+    log.compactions.push_back(Compaction {
+        read_after: 0,
+        snapshot_revision: 2,
+        prune_through: 1,
+    });
+    let (store, journal) = log.journal();
+
+    let (state, snapshot) = journal.restore::<Counter>().await.unwrap();
+    assert_eq!((state.revision, state.state.0, snapshot), (2, 2, 2));
+    let store = store.lock().unwrap();
+    assert_eq!(store.records[0].revision, 2);
+    assert_eq!(store.calls, [Load, Head, Read(0, 2), Load, Head]);
+}
+
+#[tokio::test]
+async fn durable_rejection_retries_after_concurrent_pruning() {
+    use RecoveryCall::{Head, Load, Read};
+    let (store, journal) = recovery_log(1).journal();
+    let mut entity = Entity::<Counter>::open(journal, false);
+    let decide = |state: &Counter| Err(state.0);
+    let result = entity.execute(decide).await;
+    assert!(matches!(result, Err(CommandError::Rejected(1))));
+    {
+        let mut store = store.lock().unwrap();
+        store.calls.clear();
+        store.head = 2;
+        store.records.push(Record {
+            revision: 2,
+            payload: "1".into(),
+        });
+        store.compactions.push_back(Compaction {
+            read_after: 1,
+            snapshot_revision: 2,
+            prune_through: 2,
+        });
+    }
+
+    let result = entity.execute(decide).await;
+    assert!(matches!(result, Err(CommandError::Rejected(2))));
+    assert_eq!(
+        store.lock().unwrap().calls,
+        [Head, Read(1, 2), Load, Head, Head]
+    );
+}
+
+#[tokio::test]
+async fn projection_rebuilds_from_a_new_snapshot_and_a_paged_tail() {
+    use RecoveryCall::{Head, Load, Read};
+
+    #[derive(Default)]
+    struct View(Mutex<Option<(String, i64, serde_json::Value)>>);
+    #[async_trait]
+    impl projection::ProjectionStore for View {
+        async fn put(&self, id: &str, revision: i64, fields: serde_json::Value) -> StoreResult<()> {
+            let previous = self
+                .0
+                .lock()
+                .unwrap()
+                .replace((id.into(), revision, fields));
+            assert!(previous.is_none());
+            Ok(())
+        }
+    }
+
+    let mut log = recovery_log(8);
+    log.snapshot = Some(counter_snapshot(1));
+    log.page_size = 2;
+    log.compactions.push_back(Compaction {
+        read_after: 3,
+        snapshot_revision: 4,
+        prune_through: 4,
+    });
+    let (store, journal) = log.journal();
+    let view = View::default();
+    let revision = journal
+        .project::<Counter>(
+            &view,
+            "one",
+            |counter| serde_json::json!({"count": counter.0}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(revision, 8);
+    assert_eq!(
+        view.0.into_inner().unwrap().unwrap(),
+        ("one".into(), 8, serde_json::json!({"count": 8}))
+    );
+    assert_eq!(
+        store.lock().unwrap().calls,
+        [
+            Load,
+            Head,
+            Read(1, 8),
+            Read(3, 8),
+            Load,
+            Head,
+            Read(4, 8),
+            Read(6, 8)
+        ]
+    );
+}
+
+#[tokio::test]
+async fn restore_rejects_a_gap_when_the_snapshot_does_not_cover_it() {
+    use RecoveryCall::{Head, Load, Read};
+
+    for snapshot_revision in [1, 2] {
+        let mut log = recovery_log(4);
+        log.snapshot = Some(counter_snapshot(1));
+        log.page_size = 1;
+        log.compactions.push_back(Compaction {
+            read_after: 2,
+            snapshot_revision,
+            prune_through: 3,
+        });
+        let (store, journal) = log.journal();
+        let Err(error) = journal.restore::<Counter>().await else {
+            panic!("restored across a gap at revision 3");
+        };
+        assert_eq!(error.to_string(), "missing event after snapshot");
+        assert_eq!(
+            store.lock().unwrap().calls,
+            [Load, Head, Read(1, 4), Read(2, 4), Load]
+        );
+    }
+}
+
+#[tokio::test]
+async fn restore_bounds_reloads_while_snapshots_keep_advancing() {
+    use RecoveryCall::{Head, Load, Read};
+    let mut log = recovery_log(5);
+    for revision in 1..=4 {
+        log.compactions.push_back(Compaction {
+            read_after: revision - 1,
+            snapshot_revision: revision,
+            prune_through: revision,
+        });
+    }
+    let (store, journal) = log.journal();
+    let Err(error) = journal.restore::<Counter>().await else {
+        panic!("restored past the reload limit");
+    };
+    assert_eq!(error.to_string(), "snapshot reload limit reached");
+    assert_eq!(
+        store.lock().unwrap().calls,
+        [
+            Load,
+            Head,
+            Read(0, 5),
+            Load,
+            Head,
+            Read(1, 5),
+            Load,
+            Head,
+            Read(2, 5),
+            Load,
+            Head,
+            Read(3, 5)
+        ]
+    );
+    let (state, snapshot) = journal.restore::<Counter>().await.unwrap();
+    assert_eq!((state.revision, state.state.0, snapshot), (5, 5, 4));
+}
+
+#[tokio::test]
+async fn restore_recovers_an_empty_page_only_if_a_snapshot_covers_it() {
+    use RecoveryCall::{Head, Load, Read};
+    for covered in [false, true] {
+        let mut log = recovery_log(2);
+        if covered {
+            log.compactions.push_back(Compaction {
+                read_after: 0,
+                snapshot_revision: 2,
+                prune_through: 2,
+            });
+        } else {
+            log.records.clear();
+        }
+        let (store, journal) = log.journal();
+        match journal.restore::<Counter>().await {
+            Ok((state, snapshot)) if covered => {
+                assert_eq!((state.revision, state.state.0, snapshot), (2, 2, 2));
+                assert_eq!(
+                    store.lock().unwrap().calls,
+                    [Load, Head, Read(0, 2), Load, Head]
+                );
+            }
+            Err(error) if !covered => {
+                assert_eq!(error.to_string(), "missing event after snapshot");
+                assert_eq!(store.lock().unwrap().calls, [Load, Head, Read(0, 2), Load]);
+            }
+            _ => panic!("unexpected result for covered={covered}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn restore_checks_head_and_payload_errors_before_reloading() {
+    use RecoveryCall::{Head, Load, Read};
+    let mut log = recovery_log(2);
+    log.snapshot = Some(counter_snapshot(3));
+    let (store, journal) = log.journal();
+    let Err(error) = journal.restore::<Counter>().await else {
+        panic!("restored a snapshot ahead of the log");
+    };
+    assert_eq!(error.to_string(), "stream head behind snapshot");
+    assert_eq!(store.lock().unwrap().calls, [Load, Head]);
+
+    let mut log = recovery_log(2);
+    log.records[0].payload = "invalid JSON".into();
+    let (store, journal) = log.journal();
+    let Err(error) = journal.restore::<Counter>().await else {
+        panic!("restored an unreadable event");
+    };
+    let replay = error.downcast_ref::<ReplayError>().unwrap();
+    assert_eq!(replay.revision, 1);
+    assert!(replay
+        .source()
+        .and_then(|cause| cause.downcast_ref::<serde_json::Error>())
+        .is_some());
+    assert_eq!(store.lock().unwrap().calls, [Load, Head, Read(0, 2)]);
+}
+
+#[tokio::test]
+async fn restore_refuses_unordered_pages_even_if_the_snapshot_advances() {
+    use RecoveryCall::{Head, Load, Read};
+    let mut log = recovery_log(3);
+    log.records.swap(1, 2);
+    log.compactions.push_back(Compaction {
+        read_after: 0,
+        snapshot_revision: 2,
+        prune_through: 0,
+    });
+    let (store, journal) = log.journal();
+    let Err(error) = journal.restore::<Counter>().await else {
+        panic!("restored from an unordered page");
+    };
+    assert_eq!(error.to_string(), "missing event after snapshot");
+    assert_eq!(store.lock().unwrap().calls, [Load, Head, Read(0, 3)]);
 }
 
 #[tokio::test]

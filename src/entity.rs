@@ -1,5 +1,5 @@
 //! Cached command handling for one logical stream. The caller serializes local access.
-use crate::journal::CommitError;
+use crate::journal::{CommitError, Replay};
 use crate::{Aggregate, Journal, StoreResult, Versioned};
 use std::time::Duration;
 use tokio::sync::watch;
@@ -78,6 +78,8 @@ where
         Self(Mode::Durable(Durable::open(journal, prune)))
     }
 
+    /// Durable mode checks a cached rejection against the stream head and can
+    /// rerun the decision after catching up. Keep external side effects outside it.
     pub async fn execute<E>(
         &mut self,
         decide: impl Fn(&A) -> Result<A::Event, E>,
@@ -120,7 +122,7 @@ where
         }
     }
 
-    /// On a version conflict, run the decision again against fresh state.
+    /// Run the decision again if the stream has advanced.
     /// The decision must have no external side effects.
     pub async fn execute<E>(
         &mut self,
@@ -135,29 +137,35 @@ where
                 cached = Some(self.journal.restore().await.map_err(Unavailable)?.0);
             }
             let current = cached.as_mut().expect("restored above");
-            let event = match decide(&current.state) {
-                Ok(event) => event,
-                Err(reason) => {
-                    self.current = cached;
-                    return Err(Rejected(reason));
-                }
+            let rejection = match decide(&current.state) {
+                Ok(event) => match self.journal.try_commit(current, event).await {
+                    Ok(true) => {
+                        let revision = current.revision;
+                        self.activity.send_replace(Some(revision));
+                        self.current = cached;
+                        return Ok(revision);
+                    }
+                    Ok(false) => None,
+                    Err(CommitError::BeforeAppend(err)) => {
+                        self.current = cached;
+                        return Err(Unavailable(err));
+                    }
+                    Err(CommitError::Append(err)) => return Err(Unavailable(err)),
+                },
+                Err(reason) => Some(reason),
             };
-            match self.journal.try_commit(current, event).await {
-                Ok(true) => {
-                    let revision = current.revision;
-                    self.activity.send_replace(Some(revision));
-                    self.current = cached;
-                    return Ok(revision);
+            let previous = current.revision;
+            match self.journal.replay(current).await.map_err(Unavailable)? {
+                Replay::Complete => {
+                    if let Some(reason) = rejection.filter(|_| current.revision == previous) {
+                        self.current = cached;
+                        return Err(Rejected(reason));
+                    }
                 }
-                Ok(false) => {}
-                Err(CommitError::BeforeAppend(err)) => {
-                    self.current = cached;
-                    return Err(Unavailable(err));
+                Replay::Gap => cached = None,
+                Replay::InvalidPage => {
+                    return Err(Unavailable("missing event after snapshot".into()));
                 }
-                Err(CommitError::Append(err)) => return Err(Unavailable(err)),
-            }
-            if !self.journal.catch_up(current).await.map_err(Unavailable)? {
-                cached = None;
             }
         }
         Err(Unavailable("stream contention".into()))
