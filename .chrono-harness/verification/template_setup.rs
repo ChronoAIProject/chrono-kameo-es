@@ -234,7 +234,7 @@ template_bootstrap_checksum = """
     print!(r##"
 [tasks.harness-setup]
 description = "Install selected tools and prepare this checkout"
-run = ["sh .chrono-harness/install-tools.sh", "sh .chrono-harness/setup.sh {{{{ os() }}}}-{{{{ arch() }}}}"]
+run = ["sh .chrono-harness/install-tools.sh", "sh .chrono-harness/setup.sh {{{{ os() }}}}-{{{{ arch() }}}}", "sh .chrono-harness/ci/bootstrap.sh --installed"]
 "##);
 }
 
@@ -292,10 +292,31 @@ if [ "$binding" != "$expected" ]; then
 }
 
 #[verifier::external]
+fn compare_projections(stage: &std::path::Path) {
+    let projections: [(&str, &[u8]); 3] = [
+        ("setup.sh", include_bytes!("../setup.sh")),
+        ("template-bootstrap.toml", include_bytes!("../../.config/mise/conf.d/template-bootstrap.toml")),
+        ("check-template-host.sh", include_bytes!("../check-template-host.sh")),
+    ];
+    for (name, checked_in) in projections {
+        let expected = std::fs::read(stage.join(name)).expect("read generated projection");
+        if expected != checked_in {
+            let offset = expected.iter().zip(checked_in).take_while(|(a, b)| a == b).count();
+            eprintln!("{name} differs from its generated projection at byte {offset}");
+            std::process::exit(1);
+        }
+    }
+}
+
+#[verifier::external]
 fn main() {
     boundary_expectations();
     host_check_expectations();
     match std::env::args().nth(1).as_deref() {
+        Some("--compare") => {
+            let path = std::env::args_os().nth(2).expect("projection directory");
+            compare_projections(std::path::Path::new(&path));
+        }
         Some("--mise") => emit_mise(),
         Some("--host-check") => emit_host_check(),
         _ => emit_setup(),

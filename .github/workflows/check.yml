@@ -4,7 +4,7 @@ permissions:
   contents: read
 jobs:
   setup:
-    name: ${{ matrix.runner == 'ubuntu-24.04' && (github.event_name == 'pull_request' && 'check' || 'Push setup') || 'macOS setup' }}
+    name: ${{ matrix.runner == 'ubuntu-24.04' && (github.event_name == 'pull_request' && 'Linux setup' || 'Push setup') || 'macOS setup' }}
     runs-on: ${{ matrix.runner }}
     strategy:
       matrix:
@@ -13,7 +13,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78
+      - uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4
         with:
           version: 2026.11.12
           cache: false
@@ -102,6 +102,26 @@ jobs:
               if not all(re.fullmatch(version_pattern, v) for v in (fixed[name], versions[name])):
                   raise SystemExit(f"{name}: unexpected versions {fixed[name]}, {versions[name]}")
               print(name, versions[name])
+      - name: Validate the selected file registry
+        if: runner.os == 'Linux'
+        shell: python
+        run: |
+          import json
+          import subprocess
+          from pathlib import Path
+
+          entry = ".chrono-harness/config.json"
+          config = json.loads(Path(entry).read_text())
+          documents = {entry: config}
+          for path in config["registries"].values():
+              documents[path] = json.loads(Path(path).read_text())
+          result = subprocess.run(
+              ["mise", "exec", "--", "chrono-judge-registration", "worktree-inputs-v1"],
+              input=json.dumps({"operation": "snapshot", "entry": entry, "documents": documents}),
+              text=True, stdout=subprocess.PIPE, check=True,
+          )
+          snapshot = json.loads(result.stdout)
+          print(f'{snapshot["effective_config"]} selected {len(snapshot["filemap"]["files"])} file registrations')
       - name: Prove and compare the first-setup policy
         if: github.repository == 'chrono-harness/chrono-harness-template' && runner.os == 'Linux'
         run: sh .chrono-harness/verification/check.sh
