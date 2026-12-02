@@ -8,7 +8,7 @@ mod write_behind;
 pub use entity::{CommandError, Entity, IDLE};
 mod journal;
 mod providers;
-pub use journal::{Aggregate, Journal, Versioned};
+pub use journal::{Aggregate, Journal, ReplayError, Versioned};
 pub use providers::providers;
 
 pub mod projection;

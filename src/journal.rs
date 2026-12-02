@@ -1,7 +1,11 @@
 use super::*;
 use serde::de::DeserializeOwned;
+use std::fmt;
+
+type StoreError = Box<dyn Error + Send + Sync>;
 
 /// The domain supplies the same deterministic fold for live events and replay.
+/// State used by the fold and command decisions must round-trip through JSON.
 pub trait Aggregate: Default + Serialize + DeserializeOwned {
     type Event: Serialize + DeserializeOwned;
     fn apply(&mut self, event: Self::Event) -> StoreResult<()>;
@@ -11,6 +15,35 @@ pub trait Aggregate: Default + Serialize + DeserializeOwned {
 pub struct Versioned<A> {
     pub revision: i64,
     pub state: A,
+}
+
+/// A persisted event could not be decoded or applied while replaying this journal.
+#[derive(Debug)]
+pub struct ReplayError {
+    /// The revision within the caller's stream.
+    pub revision: i64,
+    cause: StoreError,
+}
+
+impl fmt::Display for ReplayError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "cannot replay event at revision {}: {}",
+            self.revision, self.cause
+        )
+    }
+}
+
+impl Error for ReplayError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(self.cause.as_ref())
+    }
+}
+
+pub(crate) enum CommitError {
+    BeforeAppend(StoreError),
+    Append(StoreError),
 }
 
 #[derive(Clone)]
@@ -39,18 +72,56 @@ impl Journal {
         Ok(current.revision)
     }
 
+    /// Stage the fold before appending and update `current` only on confirmation.
+    /// False means the caller must refresh its expected revision before trying again.
+    /// An append error may leave storage ahead of `current`. Restore before retrying.
     pub async fn commit<A: Aggregate>(
         &self,
         current: &mut Versioned<A>,
         event: A::Event,
     ) -> StoreResult<bool> {
-        let next = current.revision.checked_add(1).ok_or("stream exhausted")?;
-        let payload = serde_json::to_string(&event)?;
-        if !self.0.events.append(current.revision, &payload).await? {
+        self.try_commit(current, event)
+            .await
+            .map_err(|err| match err {
+                CommitError::BeforeAppend(cause) | CommitError::Append(cause) => cause,
+            })
+    }
+
+    pub(crate) async fn try_commit<A: Aggregate>(
+        &self,
+        current: &mut Versioned<A>,
+        event: A::Event,
+    ) -> Result<bool, CommitError> {
+        use CommitError::{Append, BeforeAppend};
+
+        let next = current
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| BeforeAppend("stream exhausted".into()))?;
+        let payload = serde_json::to_string(&event).map_err(|err| BeforeAppend(err.into()))?;
+        let mut state: A = serde_json::to_vec(&current.state)
+            .and_then(|snapshot| serde_json::from_slice(&snapshot))
+            .map_err(|err| BeforeAppend(err.into()))?;
+        if let Err(err) = state.apply(event) {
+            // A stale fold can fail even though the command is valid on the current head.
+            if self.0.events.head().await.map_err(BeforeAppend)? != current.revision {
+                return Ok(false);
+            }
+            return Err(BeforeAppend(err));
+        }
+        if !self
+            .0
+            .events
+            .append(current.revision, &payload)
+            .await
+            .map_err(Append)?
+        {
             return Ok(false);
         }
-        current.state.apply(event)?;
-        current.revision = next;
+        *current = Versioned {
+            revision: next,
+            state,
+        };
         Ok(true)
     }
 
@@ -70,6 +141,7 @@ impl Journal {
     }
 
     /// False asks an existing projection to reload a snapshot after pruning.
+    /// Discard `current` on replay error because a failing fold may have partially mutated it.
     pub async fn catch_up<A: Aggregate>(&self, current: &mut Versioned<A>) -> StoreResult<bool> {
         let end = self.0.events.head().await?;
         if end < current.revision {
@@ -84,9 +156,13 @@ impl Journal {
                 if record.revision != current.revision + 1 || record.revision > end {
                     return Ok(false);
                 }
-                current
-                    .state
-                    .apply(serde_json::from_str(&record.payload)?)?;
+                let context = |cause| ReplayError {
+                    revision: record.revision,
+                    cause,
+                };
+                let event =
+                    serde_json::from_str(&record.payload).map_err(|err| context(err.into()))?;
+                current.state.apply(event).map_err(context)?;
                 current.revision = record.revision;
             }
         }

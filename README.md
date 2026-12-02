@@ -55,7 +55,7 @@ let revision = order.execute(|state| {
 }).await?;
 ```
 
-业务在 `Aggregate::apply` 里用 Rust 的 `match` 更新状态。Kameo actor 持有 `Entity<Order>`，在消息处理器里直接调用 `execute`。竞争写入会重新求值，发送邮件等外部副作用要在命令决策之外处理。事件确认持久化后才能更新本地状态。若提交结果未知，调用者收到错误，库会在下次执行前重新恢复。示例中重新运行同一订单的发货命令会得到业务拒绝。[可运行的订单示例](examples/order.rs)
+业务在 `Aggregate::apply` 里用 Rust 的 `match` 更新状态。Kameo actor 持有 `Entity<Order>`，在消息处理器里直接调用 `execute`。竞争写入会重新求值。命令决策和 `apply` 都应避免发送邮件等外部副作用。持久化模式先在独立状态上执行 `apply`，成功后才尝试追加，收到持久化确认后才更新本地状态和版本。若追加结果未知，调用者收到错误，实体会在下次执行前重新恢复。直接使用 `Journal::commit` 的调用者应先执行 `restore` 再判断是否重试。示例中重新运行同一订单的发货命令会得到业务拒绝。[可运行的订单示例](examples/order.rs)
 
 ```sh
 export MONGODB_URI=mongodb://127.0.0.1:27017/orders_demo
@@ -87,6 +87,8 @@ WRITE_QUEUE_PROVIDER=kafka WRITE_QUEUE_KAFKA_BROKERS=127.0.0.1:9092 \
 Redis 的 `EventStore::head` 和 `read` 报告可见数据，追加确认超时后也可能读到该条记录。恢复、命令决策和快照以已有持久快照及通过当前 AOF 确认要求的后续事件为准。确认条件不足时，恢复和检查点返回错误。持有原事件的调用方可以用 `EventStore::confirmed` 核对同版载荷，写回队列重开时会自动核对。清理只处理快照已覆盖且通过存储确认的事件。旧快照可作为恢复起点，即使覆盖的日志已经清理。
 
 `Entity::open(journal, true)` 开启空闲清理。空闲 5 秒后后台写快照，每轮最多清理 256 条已覆盖事件。独立维护任务用 `Journal::checkpoint::<A>(true)`，清理到快照版本的前一条，保留同一条流的 FIFO 写者在丢失确认后可能重投的载荷。写回实体开启清理时，其后台任务还可清理已成功确认消费的末条事件。若旧版清理已经删除待确认载荷，重开仍会报错并保留回执。直接调用 `EventStore::prune` 的应用须自行提供持久快照和写回消费确认共同覆盖的版本。默认示例保留日志。若审计或未来投影需要逐条历史，应保留日志并备份。丢弃最后一个实体后，后台工作会随发送端关闭而结束。
+
+遇到旧版本留下的不可回放事件时，从打开流时使用的流 ID 和 `ReplayError::revision` 定位记录。[诊断与恢复](docs/storage-contracts.md#恢复无法回放的历史事件)
 
 ## 构建查询投影
 
