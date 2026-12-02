@@ -52,6 +52,13 @@ def event_endpoints(event, payload, checkout, workflow_revision):
     return base, candidate, head
 
 
+def execution_inputs(workflow_ref, repository):
+    workflow = re.fullmatch(re.escape(repository) + r"/(\.github/workflows/[^/]+\.ya?ml)@.+", workflow_ref)
+    if not workflow:
+        raise ValueError(f"invalid GITHUB_WORKFLOW_REF for {repository}: {workflow_ref!r}")
+    return {workflow[1], Path(__file__).resolve().relative_to(Path.cwd()).as_posix()}
+
+
 def unique_index(rows, key):
     indexed = {}
     for name, value in rows:
@@ -78,7 +85,7 @@ def read_registration(commit, tree, path):
     )
 
 
-def contract_inputs(filemap, projects, tree, *, require_routes):
+def contract_inputs(filemap, projects, tree, running_inputs, *, require_routes):
     for document in (filemap, projects):
         if document["schema_version"] != 2 or document["status"] != "active":
             raise ValueError("expected active FILEMAP and project registries with schema version 2")
@@ -131,28 +138,30 @@ def contract_inputs(filemap, projects, tree, *, require_routes):
 
     paths = {node.removeprefix("file:") for node in reached if node.startswith("file:")}
     contract_owners = {test["id"], test["tests_for"]}
-    owned_inputs = {
+    required_inputs = {
         path for path, row in files.items()
         if row["owner"] in contract_owners and row["surface"] in {"product", "test"}
     }
-    missing_routes = sorted(owned_inputs - paths)
+    # The candidate executes both files. Either may be new at this endpoint.
+    required_inputs.update(running_inputs if require_routes else running_inputs & files.keys())
+    missing_routes = sorted(required_inputs - paths)
     if require_routes and missing_routes:
         raise ValueError(f"missing FILEMAP route to {CONTRACT} for {missing_routes}")
     # A candidate can repair or delete an input that lacked its route in the base.
-    paths.update(owned_inputs)
+    paths.update(required_inputs)
     rows = [test, *tested_owner, *(owners[node] for node in sorted(reached & owners.keys()))]
     paths.update(row["path"] for row in rows if "path" in row)
     if not paths <= files.keys():
         raise ValueError(f"unregistered Rust contract input: {sorted(paths - files.keys())}")
     return paths, (
         sorted(edge for edge in edges if edge[2] in reached),
-        sorted(owned_inputs),
+        sorted(required_inputs),
         rows,
         plan,
     )
 
 
-def select(base, candidate):
+def select(base, candidate, running_inputs):
     snapshots = []
     for commit in (base, candidate):
         tree = tree_entries(commit)
@@ -161,7 +170,9 @@ def select(base, candidate):
         filemap = read_registration(commit, tree, registries["filemap"])
         projects = read_registration(commit, tree, registries["projects"])
         try:
-            paths, registration = contract_inputs(filemap, projects, tree, require_routes=commit == candidate)
+            paths, registration = contract_inputs(
+                filemap, projects, tree, running_inputs, require_routes=commit == candidate
+            )
         except (KeyError, TypeError, ValueError) as error:
             raise ValueError(f"{commit}: {error}") from error
         snapshots.append((tree, paths, (registries["filemap"], registries["projects"], registration)))
@@ -196,7 +207,9 @@ def main(report_path):
             event, payload, evidence["event_candidate"], evidence["workflow_revision"]
         )
         evidence.update(base=base, candidate=candidate, event_head=head)
-        evidence.update(select(base, candidate))
+        running_inputs = execution_inputs(os.environ["GITHUB_WORKFLOW_REF"], os.environ["GITHUB_REPOSITORY"])
+        evidence["execution_inputs"] = sorted(running_inputs)
+        evidence.update(select(base, candidate, running_inputs))
     except (KeyError, OSError, TypeError, ValueError, subprocess.CalledProcessError) as error:
         evidence.update(decision="error", error=str(error))
     evidence["selection_wall_ms"] = round((perf_counter() - start) * 1000, 3)

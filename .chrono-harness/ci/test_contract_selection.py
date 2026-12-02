@@ -20,7 +20,9 @@ HEAD = "3" * 40
 FILEMAP = ".chrono-harness/FILEMAP.json"
 PROJECTS = ".chrono-harness/projects.json"
 LIBRARY = ".github/workflows/library.yml"
-CONTRACT_PATHS = ["src/mongo.rs", "src/queue/kafka.rs", "src/projection.rs", "Cargo.lock", LIBRARY]
+SELECTOR = ".chrono-harness/ci/contract-selection.py"
+REPOSITORY = "ChronoAIProject/chrono-kameo-es"
+CONTRACT_PATHS = ["src/mongo.rs", "src/queue/kafka.rs", "src/projection.rs", "Cargo.lock", LIBRARY, SELECTOR]
 SKIP_PATHS = ["README.md", ".chrono-harness/pr-policy.json", ".github/workflows/file-checks.yml"]
 
 
@@ -35,7 +37,7 @@ class SelectionTests(unittest.TestCase):
             "files": [
                 {
                     "path": path,
-                    "owner": "kameo" if path in CONTRACT_PATHS and path != LIBRARY else "host",
+                    "owner": "kameo" if path in CONTRACT_PATHS and path not in {LIBRARY, SELECTOR} else "host",
                     "surface": "product",
                     "edges": self.edges(path),
                 }
@@ -92,7 +94,7 @@ class SelectionTests(unittest.TestCase):
 
     def select(self):
         with patch.object(selector.subprocess, "run", side_effect=self.mock_git):
-            return selector.select(BASE, CANDIDATE)
+            return selector.select(BASE, CANDIDATE, {LIBRARY, SELECTOR})
 
     def test_event_ranges(self):
         with patch.object(selector.subprocess, "run", side_effect=self.mock_git):
@@ -149,16 +151,35 @@ class SelectionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unregistered=.*src/moved.rs"):
             self.select()
 
-    def test_contract_dependency_removal_and_project_action_change_run(self):
-        row = next(row for row in self.new_filemap["files"] if row["path"] == LIBRARY)
-        row["edges"] = []
-        self.change(FILEMAP)
-        self.assertTrue(self.select()["contract_registration_changed"])
-        self.assertEqual(self.select()["decision"], "run")
-        self.new_filemap = self.filemap
+    def test_running_workflow_and_selector_require_service_routes(self):
+        for path in (LIBRARY, SELECTOR):
+            with self.subTest(path=path):
+                old = next(row for row in self.filemap["files"] if row["path"] == path)
+                new = next(row for row in self.new_filemap["files"] if row["path"] == path)
+                new["edges"] = []
+                self.change(FILEMAP)
+                with self.assertRaisesRegex(ValueError, path):
+                    self.select()
+                old["edges"] = []
+                self.new_tree = self.tree.copy()
+                self.change(path)
+                with self.assertRaisesRegex(ValueError, path):
+                    self.select()
+                new["edges"] = self.edges(path)
+                old["edges"] = self.edges(path)
+
+    def test_project_action_change_runs(self):
         self.new_projects["scripts"][0]["actions"] = {"build": {"argv": ["build"]}}
         self.change(PROJECTS)
         self.assertEqual(self.select()["decision"], "run")
+
+    def test_runtime_paths_follow_the_event_workflow(self):
+        path = ".github/workflows/services@branch.yml"
+        for ref in ("refs/heads/branch@name", "refs/pull/19/merge"):
+            self.assertEqual(selector.execution_inputs(f"{REPOSITORY}/{path}@{ref}", REPOSITORY),
+                             {path, SELECTOR})
+        with self.assertRaisesRegex(ValueError, "GITHUB_WORKFLOW_REF"):
+            selector.execution_inputs(f"other/repo/{path}@refs/heads/main", REPOSITORY)
 
     def test_new_contract_files_require_a_registered_route(self):
         path = "tests/storage_service.rs"
