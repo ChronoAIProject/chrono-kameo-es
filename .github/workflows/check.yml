@@ -25,6 +25,7 @@ jobs:
         run: sh .chrono-harness/install-tools.sh
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          CHRONO_CI_FIXED_PINS: .config/mise/conf.d/chrono-harness.toml
           MISE_DISABLE_TOOLS: http:chrono-host-bootstrap,http:chrono-pr
       - name: Install the fixed PR client
         id: pr-client

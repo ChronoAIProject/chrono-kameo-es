@@ -16,9 +16,9 @@ impl Aggregate for Total {
 
 // Stop after publishing two events and recording the first in the journal.
 // A fresh broker connection must deliver both, including the lost acknowledgement.
-async fn recovery<F, Fut>(open: F, event_kind: &str) -> StoreResult<()>
+async fn recovery<F, Fut>(open: F, event_kind: &str, replay_without_offset: bool) -> StoreResult<()>
 where
-    F: Fn() -> Fut,
+    F: Fn(bool) -> Fut,
     Fut: std::future::Future<Output = StoreResult<Arc<dyn WriteQueue>>>,
 {
     let client = mongodb::Client::with_uri_str(std::env::var("TEST_MONGODB_URI")?).await?;
@@ -29,7 +29,7 @@ where
     ]);
     let journal = Journal(crate::providers(&db, "counter", &settings)?);
     let maintenance = Journal(crate::providers(&db, "counter", &settings)?);
-    let queue = open().await?;
+    let queue = open(false).await?;
     journal.restore::<Total>().await?;
     for (revision, payload) in [(1, "7"), (2, "2")] {
         queue
@@ -46,7 +46,7 @@ where
     assert_eq!(maintenance.0.states.load().await?.unwrap().revision, 1);
     assert_eq!(journal.0.events.read(0, 1).await?, vec![first.record]);
     drop(queue);
-    let reopened = open().await?;
+    let reopened = open(false).await?;
     let mut owner = Entity::<Total>::write_behind_with_queue(
         journal.clone(),
         NonZeroUsize::MIN,
@@ -62,7 +62,7 @@ where
         .await?;
     owner.flush().await?;
     drop(owner);
-    let queue = open().await?;
+    let queue = open(false).await?;
     assert!(queue.receive().await?.is_none());
     let (total, _) = journal.restore::<Total>().await?;
     assert_eq!((total.revision, total.state.0), (3, 14));
@@ -75,6 +75,23 @@ where
     );
     maintenance.checkpoint::<Total>(true).await?;
     assert_eq!(journal.0.events.read(0, 3).await?, log[2..]);
+    if replay_without_offset {
+        // A new group on the same dedicated partition has the broker state
+        // of an expired group: no stored offset, with all records retained.
+        let expired = open(true).await?;
+        let owner = Entity::<Total>::write_behind_with_queue(
+            journal.clone(),
+            NonZeroUsize::MIN,
+            false,
+            expired.clone(),
+        )
+        .await?;
+        owner.flush().await?;
+        drop(owner);
+        drop(expired);
+        assert!(open(true).await?.receive().await?.is_none());
+        assert_eq!(journal.restore::<Total>().await?.0.state.0, 14);
+    }
     queue
         .enqueue(Record {
             revision: 3,
@@ -103,10 +120,11 @@ async fn redis_queue_recovers_into_both_event_stores() -> StoreResult<()> {
     for kind in ["mongo", "redis"] {
         let stream = ObjectId::new().to_hex();
         recovery(
-            || async {
+            |_| async {
                 Ok(Arc::new(RedisQueue::connect(&url, &stream, 0).await?) as Arc<dyn WriteQueue>)
             },
             kind,
+            false,
         )
         .await?;
     }
@@ -160,12 +178,23 @@ async fn kafka_queue_recovers_into_redis() -> StoreResult<()> {
     .await??;
 
     recovery(
-        || async {
-            Ok(Arc::new(
-                KafkaQueue::connect(config.clone(), &topic, 0, "order-writer", "counter").await?,
-            ) as Arc<dyn WriteQueue>)
+        |expired| {
+            let config = config.clone();
+            let topic = &topic;
+            async move {
+                let group = if expired {
+                    "expired-writer"
+                } else {
+                    "order-writer"
+                };
+                Ok(
+                    Arc::new(KafkaQueue::connect(config, topic, 0, group, "counter").await?)
+                        as Arc<dyn WriteQueue>,
+                )
+            }
         },
         "redis",
+        true,
     )
     .await?;
     admin.delete_topics(&[&topic], &options).await?;

@@ -81,6 +81,12 @@ pub trait WriteQueue: Send + Sync {
     async fn receive_for_recovery(&self) -> StoreResult<Option<Delivery>> {
         self.receive().await
     }
+    /// During cursor reconstruction only, advance locally over a pruned
+    /// snapshot-covered predecessor. Leave the broker cursor untouched until
+    /// a later delivery can be confirmed. Other queues require an exact match.
+    async fn advance_pruned_history(&self, _delivery: &Delivery) -> StoreResult<bool> {
+        Ok(false)
+    }
     /// Confirm consumption of the oldest delivery. Success settles this receipt
     /// and its predecessors according to the queue's durability policy. After
     /// an error or cancellation, recover before advancing to another delivery.

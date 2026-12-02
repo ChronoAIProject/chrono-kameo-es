@@ -54,6 +54,8 @@ Entity.execute
 | Redis Streams | 入队的 XADD 已获本机及配置副本的 AOF 刷盘确认 | 新写者从同一专属 stream 读取首条待办，并确认此前可见删除已达到 AOF 要求，空队列也要确认。事件库确认追加后才 XDEL。故障切换须提升含已确认写入的副本。 |
 | Kafka（可选 feature） | 幂等生产者收到 `acks=all` 确认 | 每条流独占一个有序分区，新写者复用消费组。事件库确认追加后才提交 offset。按耐久性要求配置复制因子和最少同步副本，关闭日志压缩，保留期及容量须覆盖最长停机与积压。 |
 
+Kafka 的消费组位点保留期也应覆盖最长停机时间。位点过期且分区从 offset 0 保留时，恢复会从头读取。已由快照覆盖且日志已清理的旧记录只推进本地游标，遇到可核实的记录后才提交 broker 位点。若旧日志头也已清理，或分区已失去开头且位点缺失，先从备份核实该消费组最后成功提交的下一位点，再恢复消费组并重开。
+
 三种 actor 模式共用 `execute`。异步写回在队列满时拒绝新命令，等待容量之外最多还有一条事件正在写入。重启时先恢复快照与日志，再依次核对并处理待确认事件，完成后才接新命令。更换写回队列或从写回切到持久优先前，停接新命令，等旧写者 `flush()` 成功并退出，再交接同一条流。若入队、追加或消费确认结果未知，先用原队列恢复。自定义 `WriteQueue` 若会读到故障切换时可能回滚的消费结果，须实现 `receive_for_recovery`，在首次读取时确认所有跳过的回执已经按配置持久消费。`acknowledge` 成功也须确认之前的回执。Redis 每次打开写者额外写入一个 60 秒过期的标记，并在同一管道中通过 `WAITAOF` 确认首次读取所见的删除。客户端 ACL 需允许对 `chrono:confirm:chrono:write-queue:v1:*` 执行 `SET`。
 
 ## 执行一条命令
@@ -61,7 +63,7 @@ Entity.execute
 在业务项目中运行以下命令安装 Git 发行版。Cargo.lock 固定实际采用的提交。
 
 ```sh
-cargo add chrono-kameo-es --git https://github.com/ChronoAIProject/chrono-kameo-es --tag v0.4.2
+cargo add chrono-kameo-es --git https://github.com/ChronoAIProject/chrono-kameo-es --tag v0.4.3
 ```
 
 ```rust,ignore
@@ -99,7 +101,7 @@ WRITE_QUEUE_PROVIDER=kafka WRITE_QUEUE_KAFKA_BROKERS=127.0.0.1:9092 \
 
 `EventStore` 提供按预期版本追加、分页读取、查询末尾版本和清理。`StateStore` 保存带版本的快照。`Journal::mongo` 使用已有数据库作为两种存储，支持单节点 MongoDB 及副本集。默认等待多数派写入日志确认。
 
-MongoDB EventStore 的单条载荷上限由 `mongo_event_max_payload_bytes(stream)` 给出。按序列化后的 UTF-8 字节计数，例如 JSON 字符串的引号和转义也计入。函数从 MongoDB 的 16 MiB BSON 文档上限扣除流 ID 和事件页所需的字段开销。超限时，`EventStore::append` 在写日志前返回可从 `StoreResult` 的错误中向下转型得到的 `MongoEventTooLarge`。调用方可用同一预期版本提交较小事件。该上限适用于 MongoDB 的事件载荷。快照仍受 MongoDB 的文档上限约束。
+MongoDB EventStore 的单条载荷上限由 `mongo_event_max_payload_bytes(stream)` 给出。按序列化后的 UTF-8 字节计数，例如 JSON 字符串的引号和转义也计入。函数从 MongoDB 的 16 MiB BSON 文档上限扣除流 ID 和事件页所需的字段开销。超限时，`EventStore::append` 在写日志前返回可从 `StoreResult` 的错误中向下转型得到的 `MongoEventTooLarge`。调用方可用同一预期版本提交较小事件。写回模式也会在入队和修改状态前检查这个上限。同一写者可继续提交较小的事件。旧队列中已存在的超限回执会保留，须在停止写者后备份队列、核对日志头和积压，再按业务规则迁移该流。快照仍受 MongoDB 的文档上限约束。
 
 MongoDB 事件页最多容纳 256 条事件。加入下一条事件会超过 BSON 上限时提前换页，回放按版本继续。新版本可直接恢复 v0.3.0 的归档页、活跃页和快照，已有记录按原载荷读取。接续写入同一条流前，请将写入方和回放方都更新到支持新页布局的版本。
 
@@ -146,7 +148,7 @@ cargo run --locked --example order -- ship missed
 mongosh --quiet "$MONGODB_URI" --eval 'EJSON.stringify(db.orderSummary.find().sort({_id: 1}).toArray())'
 ```
 
-此时查询只返回 `{"_id":"first","revision":1,"shipped":true}`。`reconcile` 从同一个 MongoDB 数据库的 `stateSnapshots` 读取已绑定的 `order/` 流 ID，按绑定选择 MongoDB 或 Redis 事件库。Redis 订单使用写入时连接的 `REDIS_URL`。命令对每个流从快照和后续事件恢复，通过相同的 `project` 写入 `orderSummary`。版本为 0 的空流不生成查询文档。
+此时查询只返回 `{"_id":"first","revision":1,"shipped":true}`。`reconcile` 从同一个 MongoDB 数据库的 `stateSnapshots` 读取已绑定的 `order/` 流 ID，按绑定选择 MongoDB 或 Redis 事件库。Redis 订单使用写入时连接的 `REDIS_URL`。命令对每个流从快照和后续事件恢复，通过相同的 `project` 写入 `orderSummary`。版本为 0 的空流不生成查询文档。直接对空订单执行 `project ID` 会报错并以非零状态退出。
 
 ```sh
 cargo run --locked --example order -- reconcile

@@ -108,11 +108,9 @@ async fn ship(id: &str, settings: &HashMap<String, String>) -> StoreResult<()> {
 
 async fn ship_order(entity: Entity<Order>) -> StoreResult<()> {
     let actor: ActorRef<OrderActor> = OrderActor::spawn(OrderActor(entity));
-    println!(
-        "Accepted revision {}",
-        actor.ask(Ship).await.map_err(|e| e.to_string())?
-    );
+    let revision = actor.ask(Ship).await.map_err(|e| e.to_string())?;
     actor.ask(Flush).await.map_err(|e| e.to_string())?;
+    println!("Accepted revision {revision}");
     Ok(())
 }
 
@@ -142,6 +140,13 @@ async fn project_order(journal: &Journal, target: &MongoProjection, id: &str) ->
     journal
         .project::<Order>(target, id, |order| json!({"shipped":order.shipped}))
         .await
+}
+
+fn require_projected_revision(revision: i64) -> StoreResult<i64> {
+    if revision == 0 {
+        return Err("order has no committed events".into());
+    }
+    Ok(revision)
 }
 
 async fn reconcile(db: &Database, settings: &HashMap<String, String>) -> StoreResult<usize> {
@@ -201,7 +206,7 @@ async fn run(mut args: impl Iterator<Item = String>) -> StoreResult<()> {
             let db = database().await?;
             let journal = order_journal(&db, id, &settings)?;
             let target = order_projection(&db).await?;
-            let revision = project_order(&journal, &target, id).await?;
+            let revision = require_projected_revision(project_order(&journal, &target, id).await?)?;
             println!("Projected revision {revision}");
         }
         ("reconcile", None, None) => {
@@ -222,6 +227,12 @@ mod tests {
     #[tokio::test]
     async fn no_arguments_ship_an_in_memory_order() -> StoreResult<()> {
         run(std::iter::empty()).await
+    }
+
+    #[test]
+    fn empty_order_projection_is_reported_as_missing() {
+        assert!(require_projected_revision(0).is_err());
+        assert_eq!(require_projected_revision(3).unwrap(), 3);
     }
 
     #[tokio::test]

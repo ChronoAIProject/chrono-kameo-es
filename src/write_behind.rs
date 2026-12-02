@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 pub(crate) struct Writer {
     queue: Arc<dyn WriteQueue>,
+    events: Arc<dyn crate::EventStore>,
     tx: mpsc::Sender<()>,
     progress: watch::Receiver<Result<i64, String>>,
 }
@@ -25,7 +26,7 @@ impl Writer {
         if capacity.get() > tokio::sync::Semaphore::MAX_PERMITS {
             return Err("write queue too large".into());
         }
-        let (mut current, _) = journal.restore::<A>().await?;
+        let (mut current, snapshot) = journal.restore::<A>().await?;
         // Preserve the head until this owner confirms a receipt. Recovery's
         // first read must also settle skipped receipts from earlier owners.
         let mut prune_through = current.revision.saturating_sub(1);
@@ -38,12 +39,29 @@ impl Writer {
             }
             if r.revision <= current.revision {
                 if !journal.0.events.confirmed(r).await? {
+                    let covered = crate::recovery_policy::covered_history(
+                        r.revision,
+                        snapshot,
+                        current.revision,
+                    );
+                    if covered
+                        && journal
+                            .0
+                            .events
+                            .read(r.revision - 1, r.revision)
+                            .await?
+                            .is_empty()
+                        && queue.advance_pruned_history(&delivery).await?
+                    {
+                        pending = queue.receive().await?;
+                        continue;
+                    }
                     return Err("redelivery does not match a confirmed event".into());
                 }
             } else {
                 let event = serde_json::from_str(&r.payload)?;
-                append(&journal, current.revision, &delivery).await?;
                 current.state.apply(event)?;
+                append(&journal, current.revision, &delivery).await?;
                 current.revision = r.revision;
             }
             queue.acknowledge(&delivery).await?;
@@ -52,6 +70,7 @@ impl Writer {
         }
         let (tx, rx) = mpsc::channel(capacity.get());
         let (status, progress) = watch::channel(Ok(current.revision));
+        let events = journal.0.events.clone();
         tokio::spawn(run::<A>(
             journal,
             queue.clone(),
@@ -65,6 +84,7 @@ impl Writer {
             current,
             Self {
                 queue,
+                events,
                 tx,
                 progress,
             },
@@ -199,19 +219,19 @@ impl<A: Aggregate> Local<A> {
             .checked_add(1)
             .ok_or_else(|| Unavailable("stream exhausted".into()))?;
         let slot = match writer {
-            Some(writer) => Some((&writer.queue, writer.reserve().map_err(Unavailable)?)),
+            Some(writer) => Some((writer, writer.reserve().map_err(Unavailable)?)),
             None => None,
         };
         let event = decide(&self.current.state).map_err(Rejected)?;
         let pending = match slot {
-            Some((queue, permit)) => Some((
-                queue,
-                permit,
-                Record {
-                    revision,
-                    payload: serde_json::to_string(&event).map_err(|e| Unavailable(e.into()))?,
-                },
-            )),
+            Some((writer, permit)) => {
+                let payload = serde_json::to_string(&event).map_err(|e| Unavailable(e.into()))?;
+                writer
+                    .events
+                    .validate_payload(&payload)
+                    .map_err(Unavailable)?;
+                Some((&writer.queue, permit, Record { revision, payload }))
+            }
             None => None,
         };
         if let Err(error) = self.current.state.apply(event) {

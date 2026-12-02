@@ -39,6 +39,7 @@ struct Gate {
     calls: Mutex<Vec<EventCall>>,
     fail_head: AtomicBool,
     fail_read: AtomicBool,
+    reject_validation: AtomicBool,
     pruned_through: AtomicI64,
     pruned: Semaphore,
 }
@@ -75,6 +76,12 @@ impl EventStore for Gate {
             return Err("lost append confirmation".into());
         }
         Ok(true)
+    }
+    fn validate_payload(&self, _payload: &str) -> StoreResult<()> {
+        if self.reject_validation.load(Ordering::Relaxed) {
+            return Err("payload rejected before queue admission".into());
+        }
+        Ok(())
     }
     async fn read(&self, after: i64, through: i64) -> StoreResult<Vec<Record>> {
         self.calls
@@ -126,6 +133,7 @@ fn setup() -> (Arc<Gate>, Journal) {
         calls: Mutex::default(),
         fail_head: AtomicBool::new(false),
         fail_read: AtomicBool::new(false),
+        reject_validation: AtomicBool::new(false),
         pruned_through: AtomicI64::new(0),
         pruned: Semaphore::new(0),
     });
@@ -530,6 +538,31 @@ async fn buffered_commands_ack_before_disk_and_reject_overflow_before_applying()
 }
 
 #[tokio::test]
+async fn write_behind_rejects_store_invalid_payload_before_admission() {
+    let (gate, journal) = setup();
+    gate.reject_validation.store(true, Ordering::Relaxed);
+    let mut entity = Entity::<Counter>::write_behind(journal.clone(), NonZeroUsize::MIN, false)
+        .await
+        .unwrap();
+    assert!(entity.execute(|_| Ok::<_, ()>(1)).await.is_err());
+    assert_eq!(gate.head().await.unwrap(), 0);
+    gate.reject_validation.store(false, Ordering::Relaxed);
+    gate.permit.add_permits(1);
+    assert_eq!(
+        entity
+            .execute(|state| {
+                assert_eq!(state.0, 0);
+                Ok::<_, ()>(3)
+            })
+            .await
+            .unwrap(),
+        1
+    );
+    entity.flush().await.unwrap();
+    assert_eq!(journal.restore::<Counter>().await.unwrap().0.state.0, 3);
+}
+
+#[tokio::test]
 async fn buffered_writers_stop_on_conflict_or_unknown_storage_outcome() {
     for conflict in [false, true] {
         let (gate, journal) = setup();
@@ -554,6 +587,35 @@ async fn buffered_writers_stop_on_conflict_or_unknown_storage_outcome() {
             if conflict { 2 } else { 0 }
         );
     }
+}
+
+#[tokio::test]
+async fn recovery_keeps_an_unreplayable_delivery_out_of_the_journal() -> StoreResult<()> {
+    use crate::queue::{MemoryQueue, WriteQueue};
+    let (gate, journal) = setup();
+    let queue = Arc::new(MemoryQueue::new(NonZeroUsize::MIN));
+    queue
+        .enqueue(Record {
+            revision: 1,
+            payload: "-1".into(),
+        })
+        .await?;
+    let pending = queue.receive().await?;
+    gate.permit.add_permits(1);
+    let error = Entity::<Counter>::write_behind_with_queue(
+        journal.clone(),
+        NonZeroUsize::MIN,
+        false,
+        queue.clone(),
+    )
+    .await
+    .err()
+    .ok_or("invalid queued increment was accepted")?;
+    assert_eq!(error.to_string(), "invalid increment");
+    assert_eq!(gate.head().await?, 0);
+    assert_eq!(journal.restore::<Counter>().await?.0.state.0, 0);
+    assert_eq!(queue.receive().await?, pending);
+    Ok(())
 }
 
 #[tokio::test]

@@ -22,6 +22,7 @@ pub struct KafkaQueue {
 struct Cursor {
     offset: i64,
     pending: Option<Delivery>,
+    uncommitted_history_end: Option<i64>,
 }
 
 impl KafkaQueue {
@@ -49,20 +50,22 @@ impl KafkaQueue {
         let topic = topic.to_owned();
         let read = consumer.clone();
         let name = topic.clone();
-        let offset = tokio::task::spawn_blocking(move || -> StoreResult<i64> {
+        let (offset, uncommitted_history_end) = tokio::task::spawn_blocking(move || -> StoreResult<(i64, Option<i64>)> {
             let mut list = TopicPartitionList::new();
             list.add_partition(&name, partition);
             let (low, high) = read.fetch_watermarks(&name, partition, TIMEOUT)?;
             let position = committed_offset(&read, &list, &name, partition)?;
-            let offset = match position {
-                Offset::Offset(n) if n >= low && n <= high => n,
-                Offset::Invalid if low == 0 => 0,
-                _ => return Err("Kafka queue offset outside retained history".into()),
+            let committed = match position {
+                Offset::Offset(n) => Some(n),
+                Offset::Invalid => None,
+                other => return Err(format!("unexpected Kafka committed offset {other:?}").into()),
             };
+            let offset = crate::recovery_policy::kafka_start(low, high, committed)
+                .ok_or_else(|| format!("Kafka committed offset {committed:?} outside retained history [{low}, {high}]; restore the group's verified next offset before reopening"))?;
             let mut assignment = TopicPartitionList::new();
             assignment.add_partition_offset(&name, partition, Offset::Offset(offset))?;
             read.assign(&assignment)?;
-            Ok(offset)
+            Ok((offset, committed.is_none().then_some(high)))
         })
         .await??;
         Ok(Self {
@@ -74,6 +77,7 @@ impl KafkaQueue {
             cursor: tokio::sync::Mutex::new(Cursor {
                 offset,
                 pending: None,
+                uncommitted_history_end,
             }),
         })
     }
@@ -120,6 +124,22 @@ fn committed_offset(
 
 #[async_trait]
 impl WriteQueue for KafkaQueue {
+    async fn advance_pruned_history(&self, delivery: &Delivery) -> StoreResult<bool> {
+        let mut cursor = self.cursor.lock().await;
+        if cursor.pending.as_ref() != Some(delivery) {
+            return Ok(false);
+        }
+        let Some(next) = crate::recovery_policy::next_history_offset(
+            cursor.offset,
+            cursor.uncommitted_history_end,
+        ) else {
+            return Ok(false);
+        };
+        cursor.offset = next;
+        cursor.pending = None;
+        Ok(true)
+    }
+
     async fn enqueue(&self, record: Record) -> StoreResult<()> {
         let data = serde_json::to_vec(&record)?;
         let message = FutureRecord::to(&self.topic)
@@ -175,6 +195,7 @@ impl WriteQueue for KafkaQueue {
         list.add_partition_offset(&self.topic, self.partition, Offset::Offset(next))?;
         let consumer = self.consumer.clone();
         tokio::task::spawn_blocking(move || consumer.commit(&list, CommitMode::Sync)).await??;
+        cursor.uncommitted_history_end = None;
         cursor.pending = None;
         cursor.offset = next;
         Ok(())

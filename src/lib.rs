@@ -15,6 +15,7 @@ pub mod projection;
 pub mod queue;
 
 mod mongo;
+mod recovery_policy;
 mod redis;
 pub use mongo::{mongo_event_max_payload_bytes, MongoEventTooLarge};
 #[cfg(test)]
@@ -37,6 +38,12 @@ pub trait EventStore: Send + Sync {
     /// MongoDB checks [mongo_event_max_payload_bytes] before writing and
     /// returns [MongoEventTooLarge] for payloads above the limit.
     async fn append(&self, expected: i64, payload: &str) -> StoreResult<bool>;
+    /// Validate a serialized event before a write-behind queue admits it.
+    /// Implementations use this hook for limits that are cheaper and safer to
+    /// check before the caller observes queue admission.
+    fn validate_payload(&self, _payload: &str) -> StoreResult<()> {
+        Ok(())
+    }
     /// One ordered page of visible records in the range (after, through].
     async fn read(&self, after: i64, through: i64) -> StoreResult<Vec<Record>>;
     /// One ordered page whose events have reached the store's durability policy.
