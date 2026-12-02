@@ -65,11 +65,25 @@ pub struct Delivery {
 }
 
 #[async_trait]
+/// A FIFO with one consumer. Durable implementations must preserve the
+/// admitted records and their order across the broker failures they support.
 pub trait WriteQueue: Send + Sync {
     /// Success confirms admission. A transport error can have an unknown outcome.
     async fn enqueue(&self, record: Record) -> StoreResult<()>;
-    /// Read the oldest pending item, or None if caught up. Keep it until ack.
+    /// Read the oldest visible pending item, or None if caught up. Keep it until ack.
+    /// A visibility-only read is enough after this consumer has confirmed the
+    /// preceding acknowledgement.
     async fn receive(&self) -> StoreResult<Option<Delivery>>;
+    /// Read the first item on recovery. Success, including None, requires that
+    /// all earlier consumption skipped by this observation is already durable.
+    /// The default uses receive. Override it if receive can skip acknowledgements
+    /// that could be rolled back on a supported restart or failover.
+    async fn receive_for_recovery(&self) -> StoreResult<Option<Delivery>> {
+        self.receive().await
+    }
+    /// Confirm consumption of the oldest delivery. Success settles this receipt
+    /// and its predecessors according to the queue's durability policy. After
+    /// an error or cancellation, recover before advancing to another delivery.
     async fn acknowledge(&self, delivery: &Delivery) -> StoreResult<()>;
 }
 

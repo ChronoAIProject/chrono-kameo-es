@@ -12,6 +12,132 @@ impl Aggregate for Counter {
 }
 
 #[tokio::test]
+#[ignore = "requires TEST_MONGODB_URI"]
+async fn durable_idle_prunes_confirmed_events_and_restores_claims() -> StoreResult<()> {
+    let client = mongodb::Client::with_uri_str(std::env::var("TEST_MONGODB_URI")?).await?;
+    let db = client.database(&format!("test_durable_idle_{}", ObjectId::new()));
+    let fresh = Journal::mongo(&db, "fresh")?;
+    let legacy = Journal::mongo(&db, "legacy")?;
+    let mut seed = legacy.restore::<Counter>().await?.0;
+    assert!(legacy.commit(&mut seed, 1).await?);
+    legacy.checkpoint::<Counter>(false).await?;
+    assert!(!legacy.0.events.prune(1).await?);
+    assert!(legacy.0.events.read(0, 1).await?.is_empty());
+
+    let mut first = Entity::<Counter>::open(fresh.clone(), true);
+    let mut resumed = Entity::<Counter>::open(legacy.clone(), true);
+    assert_eq!(first.execute(|_| Ok::<_, ()>(7)).await.unwrap(), 1);
+    assert_eq!(
+        resumed
+            .execute(|state| {
+                assert_eq!(state.0, 1);
+                Ok::<_, ()>(6)
+            })
+            .await
+            .unwrap(),
+        2
+    );
+    tokio::time::sleep(IDLE + std::time::Duration::from_secs(1)).await;
+    drop((first, resumed));
+
+    for (journal, revision) in [(fresh, 1), (legacy, 2)] {
+        assert_eq!(journal.0.states.load().await?.unwrap().revision, revision);
+        assert!(journal.0.events.read(0, revision).await?.is_empty());
+        let mut restarted = Entity::<Counter>::open(journal, true);
+        let duplicate = restarted
+            .execute(|state| match state.0 {
+                7 => Err("already claimed"),
+                _ => Ok(7),
+            })
+            .await;
+        assert!(matches!(
+            duplicate,
+            Err(CommandError::Rejected("already claimed"))
+        ));
+    }
+    db.drop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_MONGODB_URI"]
+async fn durable_idle_without_success_preserves_pending_redelivery() -> StoreResult<()> {
+    use crate::queue::{MemoryQueue, WriteQueue};
+    use std::num::NonZeroUsize;
+
+    let client = mongodb::Client::with_uri_str(std::env::var("TEST_MONGODB_URI")?).await?;
+    let db = client.database(&format!("test_durable_pending_{}", ObjectId::new()));
+    let journal = Journal::mongo(&db, "pending")?;
+    let queue = Arc::new(MemoryQueue::new(NonZeroUsize::MIN));
+    let record = Record {
+        revision: 1,
+        payload: "7".into(),
+    };
+    queue.enqueue(record.clone()).await?;
+    let pending = queue.receive().await?.unwrap();
+    assert!(journal.0.events.append(0, &pending.record.payload).await?);
+
+    let idle = Entity::<Counter>::open(journal.clone(), true);
+    let mut rejected = Entity::<Counter>::open(journal.clone(), true);
+    assert!(matches!(
+        rejected.execute(|_| Err::<i64, _>("already claimed")).await,
+        Err(CommandError::Rejected("already claimed"))
+    ));
+    tokio::time::sleep(IDLE + std::time::Duration::from_secs(1)).await;
+    drop((idle, rejected));
+    assert_eq!(journal.0.states.load().await?.unwrap().revision, 1);
+    assert_eq!(
+        journal.0.events.read(0, 1).await?,
+        std::slice::from_ref(&record)
+    );
+    assert!(!journal.checkpoint::<Counter>(true).await?);
+    assert_eq!(journal.0.events.read(0, 1).await?, [record]);
+    assert_eq!(queue.receive().await?, Some(pending));
+
+    let resumed = Entity::<Counter>::write_behind_with_queue(
+        journal.clone(),
+        NonZeroUsize::MIN,
+        false,
+        queue.clone(),
+    )
+    .await?;
+    resumed.flush().await?;
+    assert!(queue.receive().await?.is_none());
+    let (restored, snapshot) = journal.restore::<Counter>().await?;
+    assert_eq!((restored.revision, restored.state.0, snapshot), (1, 7, 1));
+    drop(resumed);
+    db.drop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_MONGODB_URI"]
+async fn durable_idle_does_not_prune_past_its_confirmed_revision() -> StoreResult<()> {
+    let client = mongodb::Client::with_uri_str(std::env::var("TEST_MONGODB_URI")?).await?;
+    let db = client.database(&format!("test_durable_limit_{}", ObjectId::new()));
+    let journal = Journal::mongo(&db, "counter")?;
+    let mut owner = Entity::<Counter>::open(journal.clone(), true);
+    let mut other = Entity::<Counter>::open(journal.clone(), false);
+    assert_eq!(owner.execute(|_| Ok::<_, ()>(7)).await.unwrap(), 1);
+    assert_eq!(other.execute(|_| Ok::<_, ()>(2)).await.unwrap(), 2);
+    drop(other);
+    tokio::time::sleep(IDLE + std::time::Duration::from_secs(1)).await;
+    drop(owner);
+    assert_eq!(journal.0.states.load().await?.unwrap().revision, 2);
+    assert_eq!(
+        journal.0.events.read(0, 2).await?,
+        [Record {
+            revision: 2,
+            payload: "2".into()
+        }]
+    );
+    let (restored, snapshot) = journal.restore::<Counter>().await?;
+    assert_eq!((restored.revision, restored.state.0, snapshot), (2, 9, 2));
+    db.drop().await?;
+    Ok(())
+}
+
+#[tokio::test]
 #[ignore = "requires TEST_MONGODB_URI and TEST_REDIS_URL"]
 async fn both_event_stores_recover_prune_and_keep_expected_versions() {
     let mongo = mongodb::Client::with_uri_str(std::env::var("TEST_MONGODB_URI").unwrap())
@@ -114,16 +240,326 @@ async fn both_event_stores_recover_prune_and_keep_expected_versions() {
         assert!(journal.restore::<Counter>().await.is_err());
         assert!(journal.checkpoint::<Counter>(true).await.is_err());
     }
-    let env = std::collections::HashMap::from([
-        ("EVENT_STORE_PROVIDER".into(), "redis".into()),
-        ("REDIS_URL".into(), redis_url),
-        ("REDIS_AOF_REPLICAS".into(), "1".into()),
-    ]);
-    let journal = Journal(providers(&db, "ack", &env).unwrap());
-    let (mut current, _) = journal.restore::<Counter>().await.unwrap();
-    assert!(journal.commit(&mut current, 1).await.is_err());
-    assert_eq!((current.state.0, current.revision), (0, 0));
     db.drop().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires MongoDB and AOF Redis with no replicas at startup"]
+async fn redis_unconfirmed_tail_cannot_advance_snapshot() -> StoreResult<()> {
+    use crate::queue::{RedisQueue, WriteQueue};
+
+    let mongo = mongodb::Client::with_uri_str(std::env::var("TEST_MONGODB_URI")?).await?;
+    let db = mongo.database(&format!("test_ack_{}", ObjectId::new()));
+    let redis_url = std::env::var("TEST_REDIS_URL")?;
+    let mut settings = std::collections::HashMap::from([
+        ("EVENT_STORE_PROVIDER".into(), "redis".into()),
+        ("REDIS_URL".into(), redis_url.clone()),
+    ]);
+    let local = Journal(providers(&db, "ack", &settings)?);
+    let mut seed = local.restore::<Counter>().await?.0;
+    assert!(local.commit(&mut seed, 7).await?);
+    local.checkpoint::<Counter>(false).await?;
+    // A snapshot created by the old cleanup policy can have no retained event.
+    assert!(!local.0.events.prune(1).await?);
+    assert!(local.0.events.read(0, 1).await?.is_empty());
+
+    let untrimmed = Journal(providers(&db, "untrimmed", &settings)?);
+    let mut seed = untrimmed.restore::<Counter>().await?.0;
+    assert!(untrimmed.commit(&mut seed, 4).await?);
+    assert!(untrimmed.commit(&mut seed, 5).await?);
+    untrimmed.checkpoint::<Counter>(false).await?;
+
+    settings.insert("REDIS_AOF_REPLICAS".into(), "1".into());
+    let untrimmed = Journal(providers(&db, "untrimmed", &settings)?);
+    let journal = Journal(providers(&db, "ack", &settings)?);
+    let (mut current, snapshot) = journal.restore::<Counter>().await?;
+    assert_eq!((current.revision, current.state.0, snapshot), (1, 7, 1));
+    let original = Record {
+        revision: 2,
+        payload: "8".into(),
+    };
+    let queue_name = ObjectId::new().to_hex();
+    let queue = RedisQueue::connect(&redis_url, &queue_name, 0).await?;
+    queue.enqueue(original.clone()).await?;
+    let first = queue.receive().await?.ok_or("missing queued event")?;
+    assert_eq!(first.record, original);
+    let append_error = journal.commit(&mut current, 8).await.unwrap_err();
+    assert_eq!(
+        append_error.to_string(),
+        "Redis AOF acknowledgement unavailable"
+    );
+    assert_eq!((current.revision, current.state.0), (1, 7));
+    assert_eq!(journal.0.events.head().await?, 2);
+    assert_eq!(
+        journal.0.events.read(1, 2).await?,
+        std::slice::from_ref(&original)
+    );
+
+    let recovery_error = journal
+        .restore::<Counter>()
+        .await
+        .err()
+        .ok_or("recovery accepted an unconfirmed tail")?;
+    assert_eq!(
+        recovery_error.to_string(),
+        "Redis event confirmation unavailable"
+    );
+    let checkpoint_error = journal.checkpoint::<Counter>(true).await.unwrap_err();
+    assert_eq!(checkpoint_error.to_string(), recovery_error.to_string());
+    assert_eq!(journal.0.states.load().await?.unwrap().revision, 1);
+    assert_eq!(
+        journal.0.events.read(1, 2).await?,
+        std::slice::from_ref(&original)
+    );
+    assert_eq!(queue.receive().await?.unwrap().record, original);
+    drop(queue);
+    let trim_error = untrimmed.checkpoint::<Counter>(true).await.unwrap_err();
+    assert_eq!(trim_error.to_string(), recovery_error.to_string());
+    assert_eq!(untrimmed.0.events.read(0, 2).await?.len(), 2);
+    eprintln!("No replica: visible head 2, snapshot and decision state at 1, event 2 and its receipt retained");
+
+    // Only run the replication transition against explicitly supplied private fixtures.
+    if let Ok(replica_url) = std::env::var("TEST_REDIS_REPLICA_URL") {
+        let primary = ::redis::Client::open(redis_url.as_str())?;
+        let ::redis::ConnectionAddr::Tcp(host, port) = primary.get_connection_info().addr() else {
+            return Err("test Redis primary must use loopback TCP".into());
+        };
+        assert_eq!(host, "127.0.0.1");
+        let replica = ::redis::Client::open(replica_url.as_str())?;
+        let ::redis::ConnectionAddr::Tcp(replica_host, replica_port) =
+            replica.get_connection_info().addr()
+        else {
+            return Err("test Redis replica must use loopback TCP".into());
+        };
+        assert_eq!(replica_host, "127.0.0.1");
+        assert_ne!(port, replica_port);
+        ::redis::cmd("REPLICAOF")
+            .arg(host)
+            .arg(port)
+            .query_async::<()>(&mut replica.get_multiplexed_async_connection().await?)
+            .await?;
+        let config = ::redis::AsyncConnectionConfig::new()
+            .set_response_timeout(Some(std::time::Duration::from_secs(20)));
+        let mut conn = primary
+            .get_multiplexed_async_connection_with_config(&config)
+            .await?;
+        let (_, (local, replicas)): ((), (u32, u32)) = ::redis::pipe()
+            .cmd("SET")
+            .arg(format!("test-ack-ready:{queue_name}"))
+            .arg("1")
+            .arg("PX")
+            .arg(60000)
+            .cmd("WAITAOF")
+            .arg(1)
+            .arg(1)
+            .arg(15000)
+            .query_async(&mut conn)
+            .await?;
+        assert_eq!((local, replicas), (1, 1));
+
+        assert!(journal.0.events.confirmed(&original).await?);
+        assert!(!journal.commit(&mut current, 8).await?);
+        let queue = Arc::new(RedisQueue::connect(&redis_url, &queue_name, 0).await?);
+        let reopened = Entity::<Counter>::write_behind_with_queue(
+            journal.clone(),
+            std::num::NonZeroUsize::MIN,
+            false,
+            queue.clone(),
+        )
+        .await?;
+        reopened.flush().await?;
+        assert!(queue.receive().await?.is_none());
+        let (recovered, previous) = journal.restore::<Counter>().await?;
+        assert_eq!(
+            (recovered.revision, recovered.state.0, previous),
+            (2, 15, 1)
+        );
+        journal.checkpoint::<Counter>(true).await?;
+        let (recovered, previous) = journal.restore::<Counter>().await?;
+        assert_eq!(
+            (recovered.revision, recovered.state.0, previous),
+            (2, 15, 2)
+        );
+        assert_eq!(journal.0.events.read(0, 2).await?, [original]);
+        untrimmed.checkpoint::<Counter>(true).await?;
+        assert!(untrimmed.0.events.read(0, 1).await?.is_empty());
+        eprintln!("One AOF replica: exact event 2 confirmed once, queue drained, Mongo snapshot advanced to 2");
+        redis_queue_ack_loss_survives_promotion(&db, &redis_url, &replica_url).await?;
+    }
+    db.drop().await?;
+    Ok(())
+}
+
+async fn redis_queue_ack_loss_survives_promotion(
+    db: &mongodb::Database,
+    primary_url: &str,
+    replica_url: &str,
+) -> StoreResult<()> {
+    use crate::queue::{Delivery, RedisQueue, WriteQueue};
+    use std::num::NonZeroUsize;
+    use std::time::Duration;
+    use tokio::sync::Semaphore;
+
+    // Hold the live writer between its first durable append and XDEL while
+    // two more commands enter the queue and the replica is disconnected.
+    struct PauseAck {
+        queue: Arc<RedisQueue>,
+        ready: Semaphore,
+        resume: Semaphore,
+    }
+    #[async_trait]
+    impl WriteQueue for PauseAck {
+        async fn enqueue(&self, record: Record) -> StoreResult<()> {
+            self.queue.enqueue(record).await
+        }
+        async fn receive(&self) -> StoreResult<Option<Delivery>> {
+            self.queue.receive().await
+        }
+        async fn receive_for_recovery(&self) -> StoreResult<Option<Delivery>> {
+            self.queue.receive_for_recovery().await
+        }
+        async fn acknowledge(&self, delivery: &Delivery) -> StoreResult<()> {
+            self.ready.add_permits(1);
+            self.resume.acquire().await?.forget();
+            self.queue.acknowledge(delivery).await
+        }
+    }
+
+    let journal = Journal::mongo(db, "queue-ack")?;
+    let name = ObjectId::new().to_hex();
+    let queue = Arc::new(RedisQueue::connect(primary_url, &name, 1).await?);
+    let mut current = journal.restore::<Counter>().await?.0;
+    assert!(journal.commit(&mut current, 7).await?);
+    let paused = Arc::new(PauseAck {
+        queue: queue.clone(),
+        ready: Semaphore::new(0),
+        resume: Semaphore::new(0),
+    });
+    let mut live = Entity::<Counter>::write_behind_with_queue(
+        journal.clone(),
+        NonZeroUsize::new(3).unwrap(),
+        true,
+        paused.clone(),
+    )
+    .await?;
+    for (revision, increment) in [(2, 8), (3, 4), (4, 13)] {
+        assert_eq!(live.execute(|_| Ok::<_, ()>(increment)).await?, revision);
+    }
+    tokio::time::timeout(Duration::from_secs(10), paused.ready.acquire())
+        .await??
+        .forget();
+    let first = queue.receive().await?.ok_or("first receipt missing")?;
+
+    // Connect the replica to a listener with no Redis service. It retains
+    // the three receipts it confirmed before the outage.
+    let unavailable = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+    let replica = ::redis::Client::open(replica_url)?;
+    let mut conn = replica.get_multiplexed_async_connection().await?;
+    ::redis::cmd("REPLICAOF")
+        .arg("127.0.0.1")
+        .arg(unavailable.local_addr()?.port())
+        .query_async::<()>(&mut conn)
+        .await?;
+
+    let ack_error = "Redis queue AOF acknowledgement unavailable";
+    paused.resume.add_permits(1);
+    assert_eq!(live.flush().await.unwrap_err().to_string(), ack_error);
+    drop(live);
+    assert_eq!(queue.receive().await?.unwrap().record.revision, 3);
+    let reopen = || async {
+        let fresh = Arc::new(RedisQueue::connect(primary_url, &name, 1).await?);
+        Entity::<Counter>::write_behind_with_queue(journal.clone(), NonZeroUsize::MIN, true, fresh)
+            .await
+    };
+    let error = reopen()
+        .await
+        .err()
+        .ok_or("later receipt opened during outage")?;
+    assert_eq!(error.to_string(), ack_error);
+    assert_eq!(journal.0.events.head().await?, 2);
+    Journal::mongo(db, "queue-ack")?
+        .checkpoint::<Counter>(true)
+        .await?;
+    assert_eq!(
+        journal.0.events.read(0, 2).await?,
+        std::slice::from_ref(&first.record)
+    );
+    eprintln!("Live XDEL was visible without replica confirmation. Reopen with a pending backlog stopped at head 2, and independent cleanup retained its exact event.");
+
+    // Model an older writer that reopened twice during this same outage.
+    // Both appends reach MongoDB and both deletions are visible on Redis.
+    let mut expected = vec![first.record.clone()];
+    for revision in 3..=4 {
+        let legacy = RedisQueue::connect(primary_url, &name, 1).await?;
+        let delivery = legacy.receive().await?.ok_or("legacy receipt missing")?;
+        assert_eq!(delivery.record.revision, revision);
+        assert!(
+            journal
+                .0
+                .events
+                .append(revision - 1, &delivery.record.payload)
+                .await?
+        );
+        assert_eq!(
+            legacy.acknowledge(&delivery).await.unwrap_err().to_string(),
+            ack_error
+        );
+        expected.push(delivery.record);
+    }
+    assert!(queue.receive().await?.is_none());
+    let error = reopen()
+        .await
+        .err()
+        .ok_or("empty queue opened during outage")?;
+    assert_eq!(error.to_string(), ack_error);
+    // During upgrade, allow snapshots while queue-independent pruning
+    // stays paused until the original queue is recovered.
+    journal.checkpoint::<Counter>(false).await?;
+    assert_eq!(journal.0.events.read(0, 4).await?, expected);
+    eprintln!("Two further ambiguous legacy deletions left the primary empty. The repaired open still required durability confirmation.");
+
+    ::redis::cmd("REPLICAOF")
+        .arg("NO")
+        .arg("ONE")
+        .query_async::<()>(&mut conn)
+        .await?;
+    let promoted = Arc::new(RedisQueue::connect(replica_url, &name, 0).await?);
+    let pending: usize = ::redis::cmd("XLEN")
+        .arg(format!("chrono:write-queue:v1:{name}"))
+        .query_async(&mut conn)
+        .await?;
+    assert_eq!(pending, expected.len());
+    assert_eq!(promoted.receive().await?, Some(first));
+    let mut recovered = Entity::<Counter>::write_behind_with_queue(
+        journal.clone(),
+        NonZeroUsize::MIN,
+        true,
+        promoted.clone(),
+    )
+    .await?;
+    assert_eq!(
+        recovered
+            .execute(|state| {
+                assert_eq!(state.0, 32);
+                Ok::<_, ()>(2)
+            })
+            .await?,
+        5
+    );
+    recovered.flush().await?;
+    assert!(promoted.receive().await?.is_none());
+    expected.push(Record {
+        revision: 5,
+        payload: "2".into(),
+    });
+    assert_eq!(journal.0.events.read(0, 5).await?, expected);
+    tokio::time::sleep(IDLE + Duration::from_secs(1)).await;
+    drop(recovered);
+    assert!(journal.0.events.read(0, 5).await?.is_empty());
+    let (restored, snapshot) = journal.restore::<Counter>().await?;
+    assert_eq!((restored.revision, restored.state.0, snapshot), (5, 34, 5));
+    eprintln!("Promoted replica redelivered all three receipts. Exact log payloads were verified before acknowledgement, event 5 was appended once, and idle cleanup preserved state 34.");
+    Ok(())
 }
 
 #[tokio::test]

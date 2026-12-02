@@ -20,9 +20,11 @@ impl RedisQueue {
         })
     }
 
-    async fn persist<T: ::redis::FromRedisValue>(&self, command: ::redis::Cmd) -> StoreResult<T> {
-        let (reply, (local, replicas)): (T, (u32, u32)) = ::redis::pipe()
-            .add_command(command)
+    async fn persist<T: ::redis::FromRedisValue>(
+        &self,
+        pipeline: &mut ::redis::Pipeline,
+    ) -> StoreResult<T> {
+        let (reply, (local, replicas)): (T, (u32, u32)) = pipeline
             .cmd("WAITAOF")
             .arg(1)
             .arg(self.replicas)
@@ -34,43 +36,73 @@ impl RedisQueue {
         }
         Ok(reply)
     }
+
+    fn oldest(&self) -> ::redis::Cmd {
+        let mut cmd = ::redis::cmd("XRANGE");
+        cmd.arg(&self.key).arg("-").arg("+").arg("COUNT").arg(1);
+        cmd
+    }
 }
+
+fn delivery(page: StreamRangeReply) -> StoreResult<Option<Delivery>> {
+    page.ids
+        .into_iter()
+        .next()
+        .map(|entry| {
+            let body: String = entry.get("record").ok_or("missing Redis queue record")?;
+            Ok(Delivery {
+                record: serde_json::from_str(&body)?,
+                receipt: entry.id,
+            })
+        })
+        .transpose()
+}
+
 #[async_trait]
 impl WriteQueue for RedisQueue {
     async fn enqueue(&self, record: Record) -> StoreResult<()> {
-        let mut cmd = ::redis::cmd("XADD");
-        cmd.arg(&self.key)
-            .arg("*")
-            .arg("record")
-            .arg(serde_json::to_string(&record)?);
-        self.persist::<String>(cmd).await?;
+        self.persist::<String>(
+            ::redis::pipe()
+                .cmd("XADD")
+                .arg(&self.key)
+                .arg("*")
+                .arg("record")
+                .arg(serde_json::to_string(&record)?),
+        )
+        .await?;
         Ok(())
     }
     async fn receive(&self) -> StoreResult<Option<Delivery>> {
-        let page: StreamRangeReply = ::redis::cmd("XRANGE")
-            .arg(&self.key)
-            .arg("-")
-            .arg("+")
-            .arg("COUNT")
-            .arg(1)
-            .query_async(&mut self.conn.clone())
+        delivery(self.oldest().query_async(&mut self.conn.clone()).await?)
+    }
+    async fn receive_for_recovery(&self) -> StoreResult<Option<Delivery>> {
+        // WAITAOF covers writes on this connection. A write after XRANGE in
+        // the same pipeline also covers any deletions reflected in that read.
+        let page = self
+            .persist(
+                ::redis::pipe()
+                    .add_command(self.oldest())
+                    .cmd("SET")
+                    .arg(format!("chrono:confirm:{}", self.key))
+                    .arg("1")
+                    .arg("PX")
+                    .arg(60000)
+                    .ignore(),
+            )
             .await?;
-        page.ids
-            .into_iter()
-            .next()
-            .map(|entry| {
-                let body: String = entry.get("record").ok_or("missing Redis queue record")?;
-                Ok(Delivery {
-                    record: serde_json::from_str(&body)?,
-                    receipt: entry.id,
-                })
-            })
-            .transpose()
+        delivery(page)
     }
     async fn acknowledge(&self, delivery: &Delivery) -> StoreResult<()> {
-        let mut cmd = ::redis::cmd("XDEL");
-        cmd.arg(&self.key).arg(&delivery.receipt);
-        if self.persist::<u64>(cmd).await? != 1 {
+        if self
+            .persist::<u64>(
+                ::redis::pipe()
+                    .cmd("XDEL")
+                    .arg(&self.key)
+                    .arg(&delivery.receipt),
+            )
+            .await?
+            != 1
+        {
             return Err("Redis queue receipt missing".into());
         }
         Ok(())

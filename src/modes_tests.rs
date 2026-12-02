@@ -1,5 +1,12 @@
 use crate::*;
-use std::{num::NonZeroUsize, sync::Mutex};
+use std::{
+    collections::HashMap,
+    num::NonZeroUsize,
+    sync::{
+        atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering},
+        Mutex,
+    },
+};
 use tokio::sync::Semaphore;
 
 #[derive(Default, Serialize, Deserialize)]
@@ -8,18 +15,26 @@ impl Aggregate for Counter {
     type Event = i64;
     fn apply(&mut self, delta: i64) -> StoreResult<()> {
         self.0 += delta;
+        if delta < 0 {
+            return Err("invalid increment".into());
+        }
         Ok(())
     }
 }
 
 struct Gate {
     log: Mutex<Vec<Record>>,
+    head_calls: AtomicUsize,
     entered: Semaphore,
     permit: Semaphore,
+    lose_next_confirmation: AtomicBool,
+    pruned_through: AtomicI64,
+    pruned: Semaphore,
 }
 #[async_trait]
 impl EventStore for Gate {
     async fn head(&self) -> StoreResult<i64> {
+        self.head_calls.fetch_add(1, Ordering::Relaxed);
         Ok(self.log.lock().unwrap().len() as i64)
     }
     async fn append(&self, expected: i64, value: &str) -> StoreResult<bool> {
@@ -33,9 +48,13 @@ impl EventStore for Gate {
             revision: expected + 1,
             payload: value.into(),
         });
+        if self.lose_next_confirmation.swap(false, Ordering::Relaxed) {
+            return Err("lost append confirmation".into());
+        }
         Ok(true)
     }
     async fn read(&self, after: i64, through: i64) -> StoreResult<Vec<Record>> {
+        let after = after.max(self.pruned_through.load(Ordering::Relaxed));
         Ok(self
             .log
             .lock()
@@ -45,33 +64,260 @@ impl EventStore for Gate {
             .cloned()
             .collect())
     }
-    async fn prune(&self, _: i64) -> StoreResult<bool> {
+    async fn prune(&self, through: i64) -> StoreResult<bool> {
+        self.pruned_through.fetch_max(through, Ordering::Relaxed);
+        self.pruned.add_permits(1);
         Ok(false)
     }
 }
-struct Empty;
+#[derive(Default)]
+struct Snapshots(Mutex<Option<Record>>);
 #[async_trait]
-impl StateStore for Empty {
+impl StateStore for Snapshots {
     async fn load(&self) -> StoreResult<Option<Record>> {
-        Ok(None)
+        Ok(self.0.lock().unwrap().clone())
     }
-    async fn save(&self, _: &Record) -> StoreResult<()> {
+    async fn save(&self, snapshot: &Record) -> StoreResult<()> {
+        *self.0.lock().unwrap() = Some(snapshot.clone());
         Ok(())
     }
 }
 fn setup() -> (Arc<Gate>, Journal) {
     let gate = Arc::new(Gate {
         log: Mutex::default(),
+        head_calls: AtomicUsize::new(0),
         entered: Semaphore::new(0),
         permit: Semaphore::new(0),
+        lose_next_confirmation: AtomicBool::new(false),
+        pruned_through: AtomicI64::new(0),
+        pruned: Semaphore::new(0),
     });
     (
         gate.clone(),
         Journal(Stores {
             events: gate,
-            states: Arc::new(Empty),
+            states: Arc::new(Snapshots::default()),
         }),
     )
+}
+
+#[tokio::test]
+async fn durable_commit_discards_a_fold_that_mutated_before_failing() {
+    let (gate, journal) = setup();
+    gate.permit.add_permits(3);
+    let mut current = Versioned::<Counter>::default();
+    assert!(journal.commit(&mut current, 4).await.unwrap());
+    assert_eq!(gate.head_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(gate.entered.available_permits(), 1);
+    assert_eq!(
+        journal
+            .commit(&mut current, -1)
+            .await
+            .unwrap_err()
+            .to_string(),
+        "invalid increment"
+    );
+    assert_eq!(gate.head().await.unwrap(), 1);
+    assert_eq!(gate.head_calls.load(Ordering::Relaxed), 2);
+    assert_eq!((current.revision, current.state.0), (1, 4));
+    assert_eq!(gate.entered.available_permits(), 1);
+    assert!(journal.commit(&mut current, 2).await.unwrap());
+    let (restored, _) = journal.restore::<Counter>().await.unwrap();
+    assert_eq!((restored.revision, restored.state.0), (2, 6));
+}
+
+#[tokio::test]
+async fn durable_entity_accepts_a_valid_command_after_a_failed_fold() {
+    let (gate, journal) = setup();
+    gate.permit.add_permits(3);
+    let mut entity = Entity::<Counter>::open(journal.clone(), false);
+    assert_eq!(entity.execute(|_| Ok::<_, ()>(4)).await.unwrap(), 1);
+    let error = entity.execute(|_| Ok::<_, ()>(-1)).await.unwrap_err();
+    assert!(
+        matches!(error, CommandError::Unavailable(err) if err.to_string() == "invalid increment")
+    );
+    assert_eq!(gate.head().await.unwrap(), 1);
+    assert_eq!(gate.entered.available_permits(), 1);
+    assert_eq!(
+        entity
+            .execute(|state| {
+                assert_eq!(state.0, 4);
+                Ok::<_, ()>(2)
+            })
+            .await
+            .unwrap(),
+        2
+    );
+    let (restored, _) = journal.restore::<Counter>().await.unwrap();
+    assert_eq!((restored.revision, restored.state.0), (2, 6));
+}
+
+#[tokio::test]
+async fn durable_conflicts_leave_direct_state_unchanged_and_retry_entity_decisions() {
+    let (gate, journal) = setup();
+    gate.permit.add_permits(5);
+    let mut stale = Versioned::<Counter>::default();
+    let mut entity = Entity::<Counter>::open(journal.clone(), false);
+    assert_eq!(entity.execute(|_| Ok::<_, ()>(2)).await.unwrap(), 1);
+    assert!(!journal.commit(&mut stale, 10).await.unwrap());
+    assert_eq!((stale.revision, stale.state.0), (0, 0));
+
+    let mut winner = journal.restore::<Counter>().await.unwrap().0;
+    assert!(journal.commit(&mut winner, 3).await.unwrap());
+    let observed = Mutex::new(Vec::new());
+    let revision = entity
+        .execute(|state| {
+            observed.lock().unwrap().push(state.0);
+            Ok::<_, ()>(state.0)
+        })
+        .await
+        .unwrap();
+    assert_eq!(observed.into_inner().unwrap(), [2, 5]);
+    assert_eq!(revision, 3);
+    assert_eq!(journal.restore::<Counter>().await.unwrap().0.state.0, 10);
+}
+
+#[tokio::test]
+async fn durable_conflict_retries_a_fold_that_failed_on_stale_state() {
+    let (gate, journal) = setup();
+    gate.permit.add_permits(4);
+    let mut entity = Entity::<Counter>::open(journal.clone(), false);
+    assert_eq!(entity.execute(|_| Ok::<_, ()>(2)).await.unwrap(), 1);
+    let mut winner = journal.restore::<Counter>().await.unwrap().0;
+    assert!(journal.commit(&mut winner, 3).await.unwrap());
+    let observed = Mutex::new(Vec::new());
+    let revision = entity
+        .execute(|state| {
+            observed.lock().unwrap().push(state.0);
+            Ok::<_, ()>(state.0 - 3)
+        })
+        .await
+        .unwrap();
+    assert_eq!(observed.into_inner().unwrap(), [2, 5]);
+    assert_eq!(revision, 3);
+    assert_eq!(journal.restore::<Counter>().await.unwrap().0.state.0, 7);
+}
+
+#[tokio::test]
+async fn durable_ambiguous_append_leaves_direct_state_and_reloads_entity() {
+    let (gate, journal) = setup();
+    gate.permit.add_permits(5);
+    let mut current = Versioned::<Counter>::default();
+    gate.lose_next_confirmation.store(true, Ordering::Relaxed);
+    assert_eq!(
+        journal
+            .commit(&mut current, 4)
+            .await
+            .unwrap_err()
+            .to_string(),
+        "lost append confirmation"
+    );
+    assert_eq!((current.revision, current.state.0), (0, 0));
+    assert_eq!(gate.head().await.unwrap(), 1);
+
+    let mut entity = Entity::<Counter>::open(journal.clone(), false);
+    gate.lose_next_confirmation.store(true, Ordering::Relaxed);
+    let error = entity.execute(|_| Ok::<_, ()>(2)).await.unwrap_err();
+    assert!(
+        matches!(error, CommandError::Unavailable(err) if err.to_string() == "lost append confirmation")
+    );
+    assert_eq!(gate.head().await.unwrap(), 2);
+    assert!(gate.append(2, "3").await.unwrap());
+    assert_eq!(
+        entity
+            .execute(|state| {
+                assert_eq!(state.0, 9);
+                Ok::<_, ()>(1)
+            })
+            .await
+            .unwrap(),
+        4
+    );
+    let (restored, _) = journal.restore::<Counter>().await.unwrap();
+    assert_eq!((restored.revision, restored.state.0), (4, 10));
+}
+
+#[tokio::test]
+async fn durable_replay_identifies_and_preserves_a_legacy_bad_record() {
+    const STREAM: &str = "counter/legacy";
+
+    let (gate, journal) = setup();
+    let (_, healthy) = setup();
+    // Applications supply the stream identity when opening the journal.
+    let journals = HashMap::from([(STREAM, journal), ("counter/healthy", healthy)]);
+    let journal = &journals[STREAM];
+    gate.permit.add_permits(3);
+    for (expected, payload) in ["4", "-1", "3"].into_iter().enumerate() {
+        assert!(gate.append(expected as i64, payload).await.unwrap());
+    }
+    let original = gate.read(0, 3).await.unwrap();
+
+    let mut entity = Entity::<Counter>::open(journal.clone(), true);
+    let error = entity
+        .execute::<()>(|_| panic!("decision ran after replay failed"))
+        .await
+        .unwrap_err();
+    let cause = std::error::Error::source(&error).unwrap();
+    let failure = cause.downcast_ref::<ReplayError>().unwrap();
+    assert_eq!(failure.revision, 2);
+    assert_eq!(
+        failure.to_string(),
+        "cannot replay event at revision 2: invalid increment"
+    );
+    assert_eq!(
+        std::error::Error::source(failure).unwrap().to_string(),
+        "invalid increment"
+    );
+    assert_eq!(
+        gate.read(failure.revision - 1, failure.revision)
+            .await
+            .unwrap(),
+        [original[1].clone()]
+    );
+    assert_eq!(original[1].payload, "-1");
+    assert_eq!(
+        journal
+            .checkpoint::<Counter>(true)
+            .await
+            .unwrap_err()
+            .to_string(),
+        failure.to_string()
+    );
+    assert_eq!(
+        journals["counter/healthy"]
+            .restore::<Counter>()
+            .await
+            .unwrap()
+            .0
+            .revision,
+        0
+    );
+    assert_eq!(gate.head().await.unwrap(), 3);
+    assert_eq!(gate.read(0, 3).await.unwrap(), original);
+
+    #[derive(Default, Serialize, Deserialize)]
+    struct RepairedCounter(i64);
+    impl Aggregate for RepairedCounter {
+        type Event = i64;
+        fn apply(&mut self, delta: i64) -> StoreResult<()> {
+            // The domain has verified that the historical invalid increment had no effect.
+            self.0 += delta.max(0);
+            Ok(())
+        }
+    }
+
+    let (recovery, copy) = setup();
+    recovery.permit.add_permits(original.len());
+    for record in &original {
+        assert!(recovery
+            .append(record.revision - 1, &record.payload)
+            .await
+            .unwrap());
+    }
+    let restored = copy.restore::<RepairedCounter>().await.unwrap().0;
+    assert_eq!((restored.revision, restored.state.0), (3, 7));
+    assert_eq!(recovery.read(0, 3).await.unwrap(), original);
+    assert_eq!(gate.read(0, 3).await.unwrap(), original);
 }
 
 #[tokio::test]
@@ -195,6 +441,74 @@ async fn reopened_queue_recovers_both_sides_of_the_ack_boundary() {
         .unwrap();
     owner.flush().await.unwrap();
     assert_eq!(journal.restore::<Counter>().await.unwrap().0.state.0, 9);
+}
+
+#[tokio::test]
+async fn write_behind_idle_preserves_a_head_without_queue_acknowledgement() -> StoreResult<()> {
+    use crate::queue::{MemoryQueue, WriteQueue};
+
+    let (gate, journal) = setup();
+    let mut current = Versioned::<Counter>::default();
+    gate.permit.add_permits(2);
+    assert!(journal.commit(&mut current, 7).await?);
+    assert!(journal.commit(&mut current, 8).await?);
+    let head = Record {
+        revision: 2,
+        payload: "8".into(),
+    };
+
+    // An owner that opens an empty queue retains the journal head until it
+    // has acknowledged a receipt.
+    let idle = Entity::<Counter>::write_behind(journal.clone(), NonZeroUsize::MIN, true).await?;
+    tokio::time::timeout(IDLE * 2, gate.pruned.acquire())
+        .await??
+        .forget();
+    drop(idle);
+    assert_eq!(journal.0.states.load().await?.unwrap().revision, 2);
+    assert_eq!(gate.read(0, 2).await?, std::slice::from_ref(&head));
+
+    let mismatched = Arc::new(MemoryQueue::new(NonZeroUsize::MIN));
+    mismatched
+        .enqueue(Record {
+            payload: "99".into(),
+            ..head.clone()
+        })
+        .await?;
+    let pending = mismatched.receive().await?;
+    let error = Entity::<Counter>::write_behind_with_queue(
+        journal.clone(),
+        NonZeroUsize::MIN,
+        true,
+        mismatched.clone(),
+    )
+    .await
+    .err()
+    .ok_or("mismatched redelivery accepted")?;
+    assert_eq!(
+        error.to_string(),
+        "redelivery does not match a confirmed event"
+    );
+    assert_eq!(mismatched.receive().await?, pending);
+
+    // The promoted replica can still hold the original, already appended delivery.
+    let promoted = Arc::new(MemoryQueue::new(NonZeroUsize::MIN));
+    promoted.enqueue(head).await?;
+    let recovered = Entity::<Counter>::write_behind_with_queue(
+        journal.clone(),
+        NonZeroUsize::MIN,
+        true,
+        promoted.clone(),
+    )
+    .await?;
+    recovered.flush().await?;
+    assert!(promoted.receive().await?.is_none());
+    tokio::time::timeout(IDLE * 2, gate.pruned.acquire())
+        .await??
+        .forget();
+    assert!(gate.read(0, 2).await?.is_empty());
+    let restored = journal.restore::<Counter>().await?.0;
+    assert_eq!((restored.revision, restored.state.0), (2, 15));
+    Ok(())
 }
 
 #[tokio::test]

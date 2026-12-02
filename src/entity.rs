@@ -1,4 +1,5 @@
 //! Cached command handling for one logical stream. The caller serializes local access.
+use crate::journal::CommitError;
 use crate::{Aggregate, Journal, StoreResult, Versioned};
 use std::time::Duration;
 use tokio::sync::watch;
@@ -19,7 +20,14 @@ impl<E: std::fmt::Debug> std::fmt::Display for CommandError<E> {
         }
     }
 }
-impl<E: std::fmt::Debug> std::error::Error for CommandError<E> {}
+impl<E: std::fmt::Debug> std::error::Error for CommandError<E> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Rejected(_) => None,
+            Self::Unavailable(error) => Some(error.as_ref()),
+        }
+    }
+}
 
 use crate::write_behind::{Local, Writer};
 use std::num::NonZeroUsize;
@@ -65,7 +73,7 @@ where
         Ok(Self(Mode::WriteBehind(Local::new(current), writer)))
     }
 
-    /// Persist before applying the event. Safe for multiple owners of the same stream.
+    /// Stage the fold and persist before publishing state. Safe for multiple stream owners.
     pub fn open(journal: Journal, prune: bool) -> Self {
         Self(Mode::Durable(Durable::open(journal, prune)))
     }
@@ -93,7 +101,7 @@ where
 struct Durable<A> {
     journal: Journal,
     current: Option<Versioned<A>>,
-    activity: watch::Sender<()>,
+    activity: watch::Sender<Option<i64>>,
 }
 
 impl<A> Durable<A>
@@ -103,7 +111,7 @@ where
 {
     /// Opens one stream in the current Tokio runtime. Dropping it releases its idle worker.
     pub fn open(journal: Journal, prune: bool) -> Self {
-        let (activity, receiver) = watch::channel(());
+        let (activity, receiver) = watch::channel(None);
         tokio::spawn(checkpoint_when_idle::<A>(journal.clone(), prune, receiver));
         Self {
             journal,
@@ -118,35 +126,38 @@ where
         &mut self,
         decide: impl Fn(&A) -> Result<A::Event, E>,
     ) -> Result<i64, CommandError<E>> {
-        self.activity.send_replace(());
-        let result = self.execute_inner(decide).await;
-        if matches!(result, Err(CommandError::Unavailable(_))) {
-            self.current = None;
-        }
-        result
-    }
-
-    async fn execute_inner<E>(
-        &mut self,
-        decide: impl Fn(&A) -> Result<A::Event, E>,
-    ) -> Result<i64, CommandError<E>> {
         use CommandError::{Rejected, Unavailable};
+        self.activity.send_modify(|_| {});
+        // Cancellation during append can also leave the storage outcome unknown.
+        let mut cached = self.current.take();
         for _ in 0..8 {
-            if self.current.is_none() {
-                self.current = Some(self.journal.restore().await.map_err(Unavailable)?.0);
+            if cached.is_none() {
+                cached = Some(self.journal.restore().await.map_err(Unavailable)?.0);
             }
-            let current = self.current.as_mut().expect("restored above");
-            let event = decide(&current.state).map_err(Rejected)?;
-            if self
-                .journal
-                .commit(current, event)
-                .await
-                .map_err(Unavailable)?
-            {
-                return Ok(current.revision);
+            let current = cached.as_mut().expect("restored above");
+            let event = match decide(&current.state) {
+                Ok(event) => event,
+                Err(reason) => {
+                    self.current = cached;
+                    return Err(Rejected(reason));
+                }
+            };
+            match self.journal.try_commit(current, event).await {
+                Ok(true) => {
+                    let revision = current.revision;
+                    self.activity.send_replace(Some(revision));
+                    self.current = cached;
+                    return Ok(revision);
+                }
+                Ok(false) => {}
+                Err(CommitError::BeforeAppend(err)) => {
+                    self.current = cached;
+                    return Err(Unavailable(err));
+                }
+                Err(CommitError::Append(err)) => return Err(Unavailable(err)),
             }
             if !self.journal.catch_up(current).await.map_err(Unavailable)? {
-                self.current = None;
+                cached = None;
             }
         }
         Err(Unavailable("stream contention".into()))
@@ -156,10 +167,11 @@ where
 async fn checkpoint_when_idle<A: Aggregate + Send + Sync>(
     journal: Journal,
     prune: bool,
-    mut activity: watch::Receiver<()>,
+    mut activity: watch::Receiver<Option<i64>>,
 ) {
     let mut delay = IDLE;
     loop {
+        let confirmed = *activity.borrow();
         match tokio::time::timeout(delay, activity.changed()).await {
             Ok(Ok(())) => {
                 delay = IDLE;
@@ -169,7 +181,7 @@ async fn checkpoint_when_idle<A: Aggregate + Send + Sync>(
             Err(_) => {}
         }
         delay = IDLE;
-        let more: StoreResult<bool> = journal.checkpoint::<A>(prune).await;
+        let more = journal.checkpoint_through::<A>(prune, confirmed).await;
         match more {
             Ok(true) => {}
             Ok(false) => {

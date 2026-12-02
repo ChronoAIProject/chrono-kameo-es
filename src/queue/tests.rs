@@ -28,6 +28,7 @@ where
         ("REDIS_URL".into(), std::env::var("TEST_REDIS_URL")?),
     ]);
     let journal = Journal(crate::providers(&db, "counter", &settings)?);
+    let maintenance = Journal(crate::providers(&db, "counter", &settings)?);
     let queue = open().await?;
     journal.restore::<Total>().await?;
     for (revision, payload) in [(1, "7"), (2, "2")] {
@@ -41,6 +42,9 @@ where
     let first = queue.receive().await?.ok_or("first delivery missing")?;
     assert_eq!(first.record.revision, 1);
     assert!(journal.0.events.append(0, &first.record.payload).await?);
+    maintenance.checkpoint::<Total>(true).await?;
+    assert_eq!(maintenance.0.states.load().await?.unwrap().revision, 1);
+    assert_eq!(journal.0.events.read(0, 1).await?, vec![first.record]);
     drop(queue);
     let reopened = open().await?;
     let mut owner = Entity::<Total>::write_behind_with_queue(
@@ -62,20 +66,31 @@ where
     assert!(queue.receive().await?.is_none());
     let (total, _) = journal.restore::<Total>().await?;
     assert_eq!((total.revision, total.state.0), (3, 14));
+    let log = journal.0.events.read(0, 3).await?;
+    assert_eq!(
+        log.iter()
+            .map(|r| (r.revision, r.payload.as_str()))
+            .collect::<Vec<_>>(),
+        [(1, "7"), (2, "2"), (3, "5")]
+    );
+    maintenance.checkpoint::<Total>(true).await?;
+    assert_eq!(journal.0.events.read(0, 3).await?, log[2..]);
     queue
         .enqueue(Record {
             revision: 3,
             payload: "99".into(),
         })
         .await?;
-    assert!(Entity::<Total>::write_behind_with_queue(
-        journal,
-        NonZeroUsize::MIN,
-        false,
-        queue.clone()
-    )
-    .await
-    .is_err());
+    let reopened =
+        Entity::<Total>::write_behind_with_queue(journal, NonZeroUsize::MIN, false, queue.clone())
+            .await;
+    assert_eq!(
+        reopened
+            .err()
+            .ok_or("mismatched delivery was accepted")?
+            .to_string(),
+        "redelivery does not match a confirmed event"
+    );
     assert_eq!(queue.receive().await?.unwrap().record.payload, "99");
     db.drop().await?;
     Ok(())
@@ -83,16 +98,19 @@ where
 
 #[tokio::test]
 #[ignore = "requires MongoDB and AOF Redis"]
-async fn redis_queue_recovers_into_mongo() -> StoreResult<()> {
+async fn redis_queue_recovers_into_both_event_stores() -> StoreResult<()> {
     let url = std::env::var("TEST_REDIS_URL")?;
-    let stream = ObjectId::new().to_hex();
-    recovery(
-        || async {
-            Ok(Arc::new(RedisQueue::connect(&url, &stream, 0).await?) as Arc<dyn WriteQueue>)
-        },
-        "mongo",
-    )
-    .await
+    for kind in ["mongo", "redis"] {
+        let stream = ObjectId::new().to_hex();
+        recovery(
+            || async {
+                Ok(Arc::new(RedisQueue::connect(&url, &stream, 0).await?) as Arc<dyn WriteQueue>)
+            },
+            kind,
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 #[cfg(feature = "kafka")]
