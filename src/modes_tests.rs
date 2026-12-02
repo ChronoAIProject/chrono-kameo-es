@@ -610,7 +610,8 @@ async fn write_behind_idle_preserves_a_head_without_queue_acknowledgement() -> S
         payload: "8".into(),
     };
 
-    // The primary can show an empty queue after a failed replication acknowledgement.
+    // An owner that opens an empty queue retains the journal head until it
+    // has acknowledged a receipt.
     let idle = Entity::<Counter>::write_behind(journal.clone(), NonZeroUsize::MIN, true).await?;
     tokio::time::timeout(IDLE * 2, gate.pruned.acquire())
         .await??

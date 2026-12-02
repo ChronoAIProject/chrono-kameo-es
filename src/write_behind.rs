@@ -26,11 +26,12 @@ impl Writer {
             return Err("write queue too large".into());
         }
         let (mut current, _) = journal.restore::<A>().await?;
-        // An empty queue can hide an unconfirmed deletion on the broker primary.
-        // Keep the restored head until this owner confirms a queue acknowledgement.
+        // Preserve the head until this owner confirms a receipt. Recovery's
+        // first read must also settle skipped receipts from earlier owners.
         let mut prune_through = current.revision.saturating_sub(1);
+        let mut pending = queue.receive_for_recovery().await?;
         // Recover both sides of the append/ack crash boundary before admitting commands.
-        while let Some(delivery) = queue.receive().await? {
+        while let Some(delivery) = pending {
             let r = &delivery.record;
             if r.revision <= 0 {
                 return Err("invalid queued revision".into());
@@ -47,6 +48,7 @@ impl Writer {
             }
             queue.acknowledge(&delivery).await?;
             prune_through = r.revision;
+            pending = queue.receive().await?;
         }
         let (tx, rx) = mpsc::channel(capacity.get());
         let (status, progress) = watch::channel(Ok(current.revision));
