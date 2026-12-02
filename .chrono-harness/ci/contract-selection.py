@@ -78,7 +78,7 @@ def read_registration(commit, tree, path):
     )
 
 
-def contract_inputs(filemap, projects, tree):
+def contract_inputs(filemap, projects, tree, *, require_routes):
     for document in (filemap, projects):
         if document["schema_version"] != 2 or document["status"] != "active":
             raise ValueError("expected active FILEMAP and project registries with schema version 2")
@@ -130,12 +130,23 @@ def contract_inputs(filemap, projects, tree):
         reached.update(upstream)
 
     paths = {node.removeprefix("file:") for node in reached if node.startswith("file:")}
+    contract_owners = {test["id"], test["tests_for"]}
+    owned_inputs = {
+        path for path, row in files.items()
+        if row["owner"] in contract_owners and row["surface"] in {"product", "test"}
+    }
+    missing_routes = sorted(owned_inputs - paths)
+    if require_routes and missing_routes:
+        raise ValueError(f"missing FILEMAP route to {CONTRACT} for {missing_routes}")
+    # A candidate can repair or delete an input that lacked its route in the base.
+    paths.update(owned_inputs)
     rows = [test, *tested_owner, *(owners[node] for node in sorted(reached & owners.keys()))]
     paths.update(row["path"] for row in rows if "path" in row)
     if not paths <= files.keys():
         raise ValueError(f"unregistered Rust contract input: {sorted(paths - files.keys())}")
     return paths, (
         sorted(edge for edge in edges if edge[2] in reached),
+        sorted(owned_inputs),
         rows,
         plan,
     )
@@ -150,7 +161,7 @@ def select(base, candidate):
         filemap = read_registration(commit, tree, registries["filemap"])
         projects = read_registration(commit, tree, registries["projects"])
         try:
-            paths, registration = contract_inputs(filemap, projects, tree)
+            paths, registration = contract_inputs(filemap, projects, tree, require_routes=commit == candidate)
         except (KeyError, TypeError, ValueError) as error:
             raise ValueError(f"{commit}: {error}") from error
         snapshots.append((tree, paths, (registries["filemap"], registries["projects"], registration)))

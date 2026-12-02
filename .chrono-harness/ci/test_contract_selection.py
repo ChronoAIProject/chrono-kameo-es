@@ -32,7 +32,15 @@ class SelectionTests(unittest.TestCase):
         self.filemap = {
             "schema_version": 2,
             "status": "active",
-            "files": [{"path": path, "edges": self.edges(path)} for path in paths],
+            "files": [
+                {
+                    "path": path,
+                    "owner": "kameo" if path in CONTRACT_PATHS and path != LIBRARY else "host",
+                    "surface": "product",
+                    "edges": self.edges(path),
+                }
+                for path in paths
+            ],
             "project_edges": [],
             "execution_plans": {selector.CONTRACT: {"operations": ["test.kameo"]}},
         }
@@ -142,7 +150,7 @@ class SelectionTests(unittest.TestCase):
             self.select()
 
     def test_contract_dependency_removal_and_project_action_change_run(self):
-        row = next(row for row in self.new_filemap["files"] if row["path"] == "src/mongo.rs")
+        row = next(row for row in self.new_filemap["files"] if row["path"] == LIBRARY)
         row["edges"] = []
         self.change(FILEMAP)
         self.assertTrue(self.select()["contract_registration_changed"])
@@ -151,6 +159,37 @@ class SelectionTests(unittest.TestCase):
         self.new_projects["scripts"][0]["actions"] = {"build": {"argv": ["build"]}}
         self.change(PROJECTS)
         self.assertEqual(self.select()["decision"], "run")
+
+    def test_new_contract_files_require_a_registered_route(self):
+        path = "tests/storage_service.rs"
+        self.change(path)
+        self.change(FILEMAP)
+        row = {"path": path, "edges": []}
+        self.new_filemap["files"].append(row)
+        for owner, surface in [("kameo-tests", "test"), ("kameo", "product")]:
+            with self.subTest(owner=owner):
+                row.update(owner=owner, surface=surface, edges=[])
+                with self.assertRaisesRegex(ValueError, rf"{CANDIDATE}.*{selector.CONTRACT}.*{path}"):
+                    self.select()
+                row["edges"] = [{"kind": "build-input", "to": "file:README.md"}]
+                with self.assertRaisesRegex(ValueError, path):
+                    self.select()
+                row["edges"] = [{"kind": "build-input", "to": "file:Cargo.lock"}]
+                result = self.select()
+                self.assertEqual(result["decision"], "run")
+                self.assertEqual(result["contract_paths"], [path])
+
+    def test_repair_or_delete_previously_unrouted_input_runs(self):
+        path = "src/mongo.rs"
+        row = next(row for row in self.filemap["files"] if row["path"] == path)
+        row["edges"] = []
+        self.change(FILEMAP)
+        self.assertEqual(self.select()["decision"], "run")
+        self.new_tree.pop(path)
+        self.new_filemap["files"] = [row for row in self.new_filemap["files"] if row["path"] != path]
+        result = self.select()
+        self.assertEqual(result["decision"], "run")
+        self.assertEqual(result["contract_paths"], [path])
 
     def test_transitive_registered_dependency_is_selected(self):
         edge = {"kind": "build-input", "to": "file:Cargo.lock"}
