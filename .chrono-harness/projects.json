@@ -133,7 +133,6 @@
           "operation": "verify.recovery-policy",
           "tool": "verus",
           "argv": [
-            "--edition=2021",
             "--crate-type=lib",
             "--no-cheating",
             "--no-external-by-default",
