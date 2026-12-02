@@ -113,7 +113,7 @@ async fn run<A: Aggregate + Send + Sync>(
             match tokio::time::timeout(delay, rx.recv()).await {
                 Ok(ticket) => ticket,
                 Err(_) => {
-                    idle = match journal.checkpoint_through::<A>(prune, revision).await {
+                    idle = match journal.checkpoint_through::<A>(prune, Some(revision)).await {
                         Ok(true) => Some(crate::IDLE),
                         Ok(false) => None,
                         Err(_) => Some(std::time::Duration::from_secs(30)),

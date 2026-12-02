@@ -30,13 +30,25 @@ pub struct Record {
 
 #[async_trait]
 pub trait EventStore: Send + Sync {
+    /// The visible head. Its events may still need confirmation before replay.
     async fn head(&self) -> StoreResult<i64>;
     /// False means another writer won. Success requires a durable append.
     async fn append(&self, expected: i64, payload: &str) -> StoreResult<bool>;
-    /// One ordered page in the range (after, through].
+    /// One ordered page of visible records in the range (after, through].
     async fn read(&self, after: i64, through: i64) -> StoreResult<Vec<Record>>;
+    /// One ordered page whose events have reached the store's durability policy.
+    /// The default assumes that confirming its last record confirms earlier writes.
+    /// An empty page lets catch-up detect concurrent pruning.
+    async fn read_for_replay(&self, after: i64, through: i64) -> StoreResult<Vec<Record>> {
+        let page = self.read(after, through).await?;
+        match page.last() {
+            Some(last) if !self.confirmed(last).await? => Ok(Vec::new()),
+            _ => Ok(page),
+        }
+    }
     /// Verify an earlier append on redelivery. Implementations with reads that
-    /// can observe unconfirmed writes must add their own durability barrier.
+    /// can observe unconfirmed writes must add a durability barrier for
+    /// this exact record.
     async fn confirmed(&self, record: &Record) -> StoreResult<bool> {
         if record.revision < 1 {
             return Ok(false);
@@ -47,7 +59,9 @@ pub trait EventStore: Send + Sync {
             .first()
             == Some(record))
     }
-    /// Remove at most one page through a durable snapshot. Preserve the head.
+    /// Remove at most one page. The caller must bound removal by a durable
+    /// snapshot and, for FIFO streams, by confirmed queue consumption.
+    /// Preserve the logical head revision.
     async fn prune(&self, through: i64) -> StoreResult<bool>;
 }
 

@@ -114,16 +114,153 @@ async fn both_event_stores_recover_prune_and_keep_expected_versions() {
         assert!(journal.restore::<Counter>().await.is_err());
         assert!(journal.checkpoint::<Counter>(true).await.is_err());
     }
-    let env = std::collections::HashMap::from([
-        ("EVENT_STORE_PROVIDER".into(), "redis".into()),
-        ("REDIS_URL".into(), redis_url),
-        ("REDIS_AOF_REPLICAS".into(), "1".into()),
-    ]);
-    let journal = Journal(providers(&db, "ack", &env).unwrap());
-    let (mut current, _) = journal.restore::<Counter>().await.unwrap();
-    assert!(journal.commit(&mut current, 1).await.is_err());
-    assert_eq!((current.state.0, current.revision), (0, 0));
     db.drop().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires MongoDB and AOF Redis with no replicas at startup"]
+async fn redis_unconfirmed_tail_cannot_advance_snapshot() -> StoreResult<()> {
+    use crate::queue::{RedisQueue, WriteQueue};
+
+    let mongo = mongodb::Client::with_uri_str(std::env::var("TEST_MONGODB_URI")?).await?;
+    let db = mongo.database(&format!("test_ack_{}", ObjectId::new()));
+    let redis_url = std::env::var("TEST_REDIS_URL")?;
+    let mut settings = std::collections::HashMap::from([
+        ("EVENT_STORE_PROVIDER".into(), "redis".into()),
+        ("REDIS_URL".into(), redis_url.clone()),
+    ]);
+    let local = Journal(providers(&db, "ack", &settings)?);
+    let mut seed = local.restore::<Counter>().await?.0;
+    assert!(local.commit(&mut seed, 7).await?);
+    local.checkpoint::<Counter>(false).await?;
+    // A snapshot created by the old cleanup policy can have no retained event.
+    assert!(!local.0.events.prune(1).await?);
+    assert!(local.0.events.read(0, 1).await?.is_empty());
+
+    let untrimmed = Journal(providers(&db, "untrimmed", &settings)?);
+    let mut seed = untrimmed.restore::<Counter>().await?.0;
+    assert!(untrimmed.commit(&mut seed, 4).await?);
+    assert!(untrimmed.commit(&mut seed, 5).await?);
+    untrimmed.checkpoint::<Counter>(false).await?;
+
+    settings.insert("REDIS_AOF_REPLICAS".into(), "1".into());
+    let untrimmed = Journal(providers(&db, "untrimmed", &settings)?);
+    let journal = Journal(providers(&db, "ack", &settings)?);
+    let (mut current, snapshot) = journal.restore::<Counter>().await?;
+    assert_eq!((current.revision, current.state.0, snapshot), (1, 7, 1));
+    let original = Record {
+        revision: 2,
+        payload: "8".into(),
+    };
+    let queue_name = ObjectId::new().to_hex();
+    let queue = RedisQueue::connect(&redis_url, &queue_name, 0).await?;
+    queue.enqueue(original.clone()).await?;
+    let first = queue.receive().await?.ok_or("missing queued event")?;
+    assert_eq!(first.record, original);
+    let append_error = journal.commit(&mut current, 8).await.unwrap_err();
+    assert_eq!(
+        append_error.to_string(),
+        "Redis AOF acknowledgement unavailable"
+    );
+    assert_eq!((current.revision, current.state.0), (1, 7));
+    assert_eq!(journal.0.events.head().await?, 2);
+    assert_eq!(
+        journal.0.events.read(1, 2).await?,
+        std::slice::from_ref(&original)
+    );
+
+    let recovery_error = journal
+        .restore::<Counter>()
+        .await
+        .err()
+        .ok_or("recovery accepted an unconfirmed tail")?;
+    assert_eq!(
+        recovery_error.to_string(),
+        "Redis event confirmation unavailable"
+    );
+    let checkpoint_error = journal.checkpoint::<Counter>(true).await.unwrap_err();
+    assert_eq!(checkpoint_error.to_string(), recovery_error.to_string());
+    assert_eq!(journal.0.states.load().await?.unwrap().revision, 1);
+    assert_eq!(
+        journal.0.events.read(1, 2).await?,
+        std::slice::from_ref(&original)
+    );
+    assert_eq!(queue.receive().await?.unwrap().record, original);
+    drop(queue);
+    let trim_error = untrimmed.checkpoint::<Counter>(true).await.unwrap_err();
+    assert_eq!(trim_error.to_string(), recovery_error.to_string());
+    assert_eq!(untrimmed.0.events.read(0, 2).await?.len(), 2);
+    eprintln!("No replica: visible head 2, snapshot and decision state at 1, event 2 and its receipt retained");
+
+    // Only run the replication transition against explicitly supplied private fixtures.
+    if let Ok(replica_url) = std::env::var("TEST_REDIS_REPLICA_URL") {
+        let primary = ::redis::Client::open(redis_url.as_str())?;
+        let ::redis::ConnectionAddr::Tcp(host, port) = primary.get_connection_info().addr() else {
+            return Err("test Redis primary must use loopback TCP".into());
+        };
+        assert_eq!(host, "127.0.0.1");
+        let replica = ::redis::Client::open(replica_url)?;
+        let ::redis::ConnectionAddr::Tcp(replica_host, replica_port) =
+            replica.get_connection_info().addr()
+        else {
+            return Err("test Redis replica must use loopback TCP".into());
+        };
+        assert_eq!(replica_host, "127.0.0.1");
+        assert_ne!(port, replica_port);
+        ::redis::cmd("REPLICAOF")
+            .arg(host)
+            .arg(port)
+            .query_async::<()>(&mut replica.get_multiplexed_async_connection().await?)
+            .await?;
+        let config = ::redis::AsyncConnectionConfig::new()
+            .set_response_timeout(Some(std::time::Duration::from_secs(20)));
+        let mut conn = primary
+            .get_multiplexed_async_connection_with_config(&config)
+            .await?;
+        let (_, (local, replicas)): ((), (u32, u32)) = ::redis::pipe()
+            .cmd("SET")
+            .arg(format!("test-ack-ready:{queue_name}"))
+            .arg("1")
+            .arg("PX")
+            .arg(60000)
+            .cmd("WAITAOF")
+            .arg(1)
+            .arg(1)
+            .arg(15000)
+            .query_async(&mut conn)
+            .await?;
+        assert_eq!((local, replicas), (1, 1));
+
+        assert!(journal.0.events.confirmed(&original).await?);
+        assert!(!journal.commit(&mut current, 8).await?);
+        let queue = Arc::new(RedisQueue::connect(&redis_url, &queue_name, 0).await?);
+        let reopened = Entity::<Counter>::write_behind_with_queue(
+            journal.clone(),
+            std::num::NonZeroUsize::MIN,
+            false,
+            queue.clone(),
+        )
+        .await?;
+        reopened.flush().await?;
+        assert!(queue.receive().await?.is_none());
+        let (recovered, previous) = journal.restore::<Counter>().await?;
+        assert_eq!(
+            (recovered.revision, recovered.state.0, previous),
+            (2, 15, 1)
+        );
+        journal.checkpoint::<Counter>(true).await?;
+        let (recovered, previous) = journal.restore::<Counter>().await?;
+        assert_eq!(
+            (recovered.revision, recovered.state.0, previous),
+            (2, 15, 2)
+        );
+        assert_eq!(journal.0.events.read(0, 2).await?, [original]);
+        untrimmed.checkpoint::<Counter>(true).await?;
+        assert!(untrimmed.0.events.read(0, 1).await?.is_empty());
+        eprintln!("One AOF replica: exact event 2 confirmed once, queue drained, Mongo snapshot advanced to 2");
+    }
+    db.drop().await?;
+    Ok(())
 }
 
 #[tokio::test]

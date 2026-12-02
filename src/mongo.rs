@@ -181,6 +181,11 @@ impl EventStore for MongoEventStore {
         })
     }
 
+    async fn read_for_replay(&self, after: i64, through: i64) -> StoreResult<Vec<Record>> {
+        // The primary's majority reads already return durable records.
+        self.read(after, through).await
+    }
+
     async fn prune(&self, through: i64) -> StoreResult<bool> {
         // The compound BSON _id keeps each stream's sealed pages in revision order.
         let older = doc! {"_id":{"$gte":self.id(0), "$lte":self.id((through-1) / PAGE as i64)},

@@ -1,5 +1,9 @@
 use super::*;
-use ::redis::{aio::ConnectionManager, streams::StreamRangeReply, Client};
+use ::redis::{
+    aio::ConnectionManager,
+    streams::{StreamId, StreamRangeReply},
+    Client,
+};
 use std::time::Duration;
 use tokio::sync::OnceCell;
 
@@ -54,6 +58,13 @@ fn revision(id: &str) -> StoreResult<i64> {
     Ok(id.strip_suffix("-0").ok_or("invalid event ID")?.parse()?)
 }
 
+fn stream_record(entry: &StreamId) -> StoreResult<Record> {
+    Ok(Record {
+        revision: revision(&entry.id)?,
+        payload: entry.get("payload").ok_or("missing event payload")?,
+    })
+}
+
 #[async_trait]
 impl EventStore for RedisEventStore {
     async fn head(&self) -> StoreResult<i64> {
@@ -96,15 +107,7 @@ impl EventStore for RedisEventStore {
             .arg(PAGE)
             .query_async(&mut self.connection().await?)
             .await?;
-        page.ids
-            .into_iter()
-            .map(|entry| {
-                Ok(Record {
-                    revision: revision(&entry.id)?,
-                    payload: entry.get("payload").ok_or("missing event payload")?,
-                })
-            })
-            .collect()
+        page.ids.iter().map(stream_record).collect()
     }
     async fn confirmed(&self, record: &Record) -> StoreResult<bool> {
         // A reader on a fresh connection cannot WAITAOF a previous connection's
@@ -143,16 +146,20 @@ return 1"#;
             .arg(PAGE + 1)
             .query_async(&mut conn)
             .await?;
-        let boundary = prefix
-            .ids
-            .get(PAGE)
-            .map(|e| e.id.clone())
-            .unwrap_or_else(|| format!("{through}-1"));
+        let Some(last) = prefix.ids.iter().take(PAGE).next_back() else {
+            return Ok(false);
+        };
+        // A historical snapshot may cover writes that lacked replica confirmation.
+        // Fence the exact trim boundary even when replay started at that snapshot.
+        let last = stream_record(last)?;
+        if !self.confirmed(&last).await? {
+            return Err("Redis prune boundary changed before confirmation".into());
+        }
         ::redis::cmd("XTRIM")
             .arg(&self.key)
             .arg("MINID")
             .arg("=")
-            .arg(boundary)
+            .arg(format!("{}-1", last.revision))
             .query_async::<u64>(&mut conn)
             .await?;
         Ok(prefix.ids.len() > PAGE)

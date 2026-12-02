@@ -76,7 +76,7 @@ impl Journal {
             return Err("stream head behind snapshot".into());
         }
         while current.revision < end {
-            let page = self.0.events.read(current.revision, end).await?;
+            let page = self.0.events.read_for_replay(current.revision, end).await?;
             if page.is_empty() {
                 return Ok(false);
             }
@@ -93,17 +93,20 @@ impl Journal {
         Ok(true)
     }
 
+    /// Save a durable snapshot. Standalone cleanup keeps its last event for
+    /// a FIFO writer that appended it but may still owe a consumption ACK.
+    /// A true result means there is more eligible log to remove.
     pub async fn checkpoint<A: Aggregate>(&self, prune: bool) -> StoreResult<bool> {
-        self.checkpoint_through::<A>(prune, i64::MAX).await
+        self.checkpoint_through::<A>(prune, None).await
     }
 
     pub(crate) async fn checkpoint_through<A: Aggregate>(
         &self,
         prune: bool,
-        acknowledged: i64,
+        acknowledged: Option<i64>,
     ) -> StoreResult<bool> {
         let (current, previous) = self.restore::<A>().await?;
-        if current.revision == 0 || current.revision > acknowledged {
+        if current.revision == 0 || acknowledged.is_some_and(|ack| current.revision > ack) {
             return Ok(false);
         }
         if current.revision > previous {
@@ -113,8 +116,14 @@ impl Journal {
             };
             self.0.states.save(&snapshot).await?;
         }
-        if prune {
-            return self.0.events.prune(current.revision).await;
+        // One FIFO owner acknowledges an append before appending its successor.
+        let through = if acknowledged.is_some() {
+            current.revision
+        } else {
+            current.revision - 1
+        };
+        if prune && through > 0 {
+            return self.0.events.prune(through).await;
         }
         Ok(false)
     }

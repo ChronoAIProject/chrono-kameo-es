@@ -84,7 +84,9 @@ WRITE_QUEUE_PROVIDER=kafka WRITE_QUEUE_KAFKA_BROKERS=127.0.0.1:9092 \
 
 需要 Redis Streams 时，用 `Journal(providers(&db, stream, &settings)?)` 打开同一接口。在 settings 中指定 `EVENT_STORE_PROVIDER=redis` 和 `REDIS_URL`。`STATE_STORE_PROVIDER=mongo` 是默认值。使用开启 AOF、配置 noeviction 的 Redis 7.2+。确认追加使用同一连接的 XADD 和 WAITAOF。`REDIS_AOF_REPLICAS` 可增加必须刷盘的副本数，默认 0。部署自动故障切换时需要提升包含已确认写入的副本。同一逻辑流的所有进程应连接同一组存储。快照集合记录事件存储实现，配置冲突会返回错误。
 
-`Entity::open(journal, true)` 开启空闲清理。空闲 5 秒后后台写快照，每轮最多清理 256 条已覆盖事件。默认示例保留日志。开启清理后，可从快照和后续事件恢复当前状态。若审计或未来投影需要逐条历史，应保留日志并备份。丢弃最后一个实体后，后台工作会随发送端关闭而结束。
+Redis 的 `EventStore::head` 和 `read` 报告可见数据，追加确认超时后也可能读到该条记录。恢复、命令决策和快照以已有持久快照及通过当前 AOF 确认要求的后续事件为准。确认条件不足时，恢复和检查点返回错误。持有原事件的调用方可以用 `EventStore::confirmed` 核对同版载荷，写回队列重开时会自动核对。清理只处理快照已覆盖且通过存储确认的事件。旧快照可作为恢复起点，即使覆盖的日志已经清理。
+
+`Entity::open(journal, true)` 开启空闲清理。空闲 5 秒后后台写快照，每轮最多清理 256 条已覆盖事件。独立维护任务用 `Journal::checkpoint::<A>(true)`，清理到快照版本的前一条，保留同一条流的 FIFO 写者在丢失确认后可能重投的载荷。写回实体开启清理时，其后台任务还可清理已成功确认消费的末条事件。若旧版清理已经删除待确认载荷，重开仍会报错并保留回执。直接调用 `EventStore::prune` 的应用须自行提供持久快照和写回消费确认共同覆盖的版本。默认示例保留日志。若审计或未来投影需要逐条历史，应保留日志并备份。丢弃最后一个实体后，后台工作会随发送端关闭而结束。
 
 ## 构建查询投影
 
@@ -109,3 +111,5 @@ journal.project::<Order>(&target, "42", |order| json!({"shipped": order.shipped}
 API 副本共享权威存储，负载均衡后可水平扩展。对每条流的读侧写入可分配到不同 worker，部署平台可以按 CPU 或队列积压扩缩容。单个热点流的写入吞吐仍受顺序约束，数据库、连接池和分片需要另外规划。库本身不会创建集群资源。
 
 以仓库固定的 Rust 工具链运行 `cargo fmt --check` 和 `cargo clippy --all-targets --all-features --locked -- -D warnings`。设置 `TEST_MONGODB_URI`、`TEST_REDIS_URL`、`TEST_ELASTICSEARCH_URL` 和 `TEST_KAFKA_BROKERS` 后，运行 `cargo test --all-features --locked -- --include-ignored`。真实服务的契约验收与模板安装检查分别执行。[CI 服务配置](.github/workflows/library.yml) · [仓库工具说明](.chrono-harness/USAGE.md)
+
+验证 Redis 确认条件恢复时，使用两个独立的临时 Redis 实例，均开启 AOF，并用回环地址设置 `TEST_REDIS_URL` 和 `TEST_REDIS_REPLICA_URL`。主实例起初没有副本。契约测试 `redis_unconfirmed_tail_cannot_advance_snapshot` 验证确认不足，然后通过 `REPLICAOF` 接入第二个实例并验证恢复。
