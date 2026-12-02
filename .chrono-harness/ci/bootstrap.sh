@@ -15,31 +15,44 @@ if ! command -v mise >/dev/null 2>&1; then
     printf '%s\n' "$manager_dir" >> "${GITHUB_PATH:?missing Actions path file}"
 fi
 
-if [ "$#" -eq 0 ] && [ "${GITHUB_ACTIONS:-}" = true ]; then
+case "$#:${1:-}" in
+    0:) verified= ;;
+    2:--verified) verified=${2:?missing verified tool directory} ;;
+    *) echo 'expected no arguments or --verified DIRECTORY' >&2; exit 2 ;;
+esac
+if [ -z "$verified" ] && [ "${GITHUB_ACTIONS:-}" = true ]; then
     mise trust
     mise install
 fi
 
 bin=.chrono-harness/bin
+if [ -L "$bin" ]; then
+    echo "Cannot bind installed tools through symbolic link $bin" >&2
+    exit 1
+fi
 mkdir -p "$bin"
 # Only the executables declared as host-local entry points need links.
 programs=$(jq -er '.tools[].program | select(startswith(".chrono-harness/bin/"))' .chrono-harness/config.json)
 while IFS= read -r program; do
     case "${program#"$bin"/}" in */*|""|.|..) echo "Invalid tool path: $program" >&2; exit 1 ;; esac
     name=${program##*/}
-    if [ "${1:-}" = --installed ]; then
-        selected=$(mise ls --current --json "http:$name")
-        if [ "$(printf '%s\n' "$selected" | jq -er 'length')" = 0 ]; then continue; fi
-    fi
-    installed=$(mise which "$name")
     if [ -e "$program" ] && [ ! -L "$program" ]; then
         echo "A file already occupies the registered tool path: $program" >&2
         exit 1
+    fi
+    if [ -z "$verified" ]; then
+        installed=$(mise which "$name")
+    elif [ -f "$verified/$name.path" ]; then
+        installed=$(cat "$verified/$name.path")
+    else
+        # A disabled tool has no entry in this installation.
+        if [ -L "$program" ]; then rm "$program"; fi
+        continue
     fi
     ln -sfn "$installed" "$program"
 done <<EOF
 $programs
 EOF
-if [ -n "${GITHUB_PATH:-}" ]; then
+if [ -z "$verified" ] && [ -n "${GITHUB_PATH:-}" ]; then
     mise bin-paths >> "$GITHUB_PATH"
 fi
