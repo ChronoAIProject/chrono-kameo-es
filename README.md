@@ -44,7 +44,7 @@ Entity.execute
 在业务项目中运行以下命令安装 Git 发行版。Cargo.lock 固定实际采用的提交。
 
 ```sh
-cargo add chrono-kameo-es --git https://github.com/ChronoAIProject/chrono-kameo-es --tag v0.3.1
+cargo add chrono-kameo-es --git https://github.com/ChronoAIProject/chrono-kameo-es --tag v0.3.2
 ```
 
 ```rust,ignore

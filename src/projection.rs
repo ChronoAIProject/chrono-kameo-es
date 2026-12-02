@@ -77,7 +77,11 @@ pub mod elastic {
                 .json(&fields)
                 .send()
                 .await?;
-            if response.status() == StatusCode::CONFLICT {
+            let status = response.status();
+            if status.is_success() {
+                return Ok(());
+            }
+            if status == StatusCode::CONFLICT {
                 let detail: Value = response.json().await?;
                 if detail["error"]["type"] == "version_conflict_engine_exception" {
                     return Ok(());
@@ -85,7 +89,7 @@ pub mod elastic {
                 return Err("Elasticsearch rejected projection update".into());
             }
             response.error_for_status()?;
-            Ok(())
+            Err(format!("Elasticsearch projection update returned HTTP {status}").into())
         }
     }
 }

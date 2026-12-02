@@ -49,6 +49,14 @@ pub(crate) enum CommitError {
 #[derive(Clone)]
 pub struct Journal(pub Stores);
 
+const SNAPSHOT_RELOAD_LIMIT: usize = 3;
+
+pub(crate) enum Replay {
+    Complete,
+    Gap,
+    InvalidPage,
+}
+
 impl Journal {
     /// Open a MongoDB event stream and its snapshot with the existing database handle.
     pub fn mongo(db: &mongodb::Database, stream: &str) -> StoreResult<Self> {
@@ -125,24 +133,53 @@ impl Journal {
         Ok(true)
     }
 
+    /// Return the recovered state and the revision of the snapshot used, or zero
+    /// for an empty snapshot. Concurrent pruning can trigger a bounded reload.
     pub async fn restore<A: Aggregate>(&self) -> StoreResult<(Versioned<A>, i64)> {
-        let mut current = match self.0.states.load().await? {
-            Some(snapshot) => Versioned {
-                revision: snapshot.revision,
-                state: serde_json::from_str(&snapshot.payload)?,
-            },
-            None => Versioned::default(),
-        };
-        let previous = current.revision;
-        if !self.catch_up(&mut current).await? {
-            return Err("missing event after snapshot".into());
+        let mut snapshot = self.0.states.load().await?;
+        let mut reloads = 0;
+        loop {
+            let mut current = match snapshot {
+                Some(snapshot) => Versioned {
+                    revision: snapshot.revision,
+                    state: serde_json::from_str(&snapshot.payload)?,
+                },
+                None => Versioned::default(),
+            };
+            let previous = current.revision;
+            match self.replay(&mut current).await? {
+                Replay::Complete => return Ok((current, previous)),
+                Replay::InvalidPage => return Err("missing event after snapshot".into()),
+                Replay::Gap => {}
+            }
+            if reloads == SNAPSHOT_RELOAD_LIMIT {
+                return Err("snapshot reload limit reached".into());
+            }
+            // The new snapshot must include the first missing revision, even
+            // if replay already applied part of the tail before finding it.
+            snapshot = self
+                .0
+                .states
+                .load()
+                .await?
+                .filter(|snapshot| snapshot.revision > current.revision);
+            if snapshot.is_none() {
+                return Err("missing event after snapshot".into());
+            }
+            reloads += 1;
         }
-        Ok((current, previous))
     }
 
     /// False asks an existing projection to reload a snapshot after pruning.
     /// Discard `current` on replay error because a failing fold may have partially mutated it.
     pub async fn catch_up<A: Aggregate>(&self, current: &mut Versioned<A>) -> StoreResult<bool> {
+        Ok(matches!(self.replay(current).await?, Replay::Complete))
+    }
+
+    pub(crate) async fn replay<A: Aggregate>(
+        &self,
+        current: &mut Versioned<A>,
+    ) -> StoreResult<Replay> {
         let end = self.0.events.head().await?;
         if end < current.revision {
             return Err("stream head behind snapshot".into());
@@ -150,11 +187,21 @@ impl Journal {
         while current.revision < end {
             let page = self.0.events.read_for_replay(current.revision, end).await?;
             if page.is_empty() {
-                return Ok(false);
+                return Ok(Replay::Gap);
             }
-            for record in page {
-                if record.revision != current.revision + 1 || record.revision > end {
-                    return Ok(false);
+            for (index, record) in page.iter().enumerate() {
+                if record.revision <= current.revision || record.revision > end {
+                    return Ok(Replay::InvalidPage);
+                }
+                if record.revision != current.revision + 1 {
+                    let remaining = &page[index..];
+                    if remaining
+                        .windows(2)
+                        .any(|pair| pair[1].revision <= pair[0].revision || pair[1].revision > end)
+                    {
+                        return Ok(Replay::InvalidPage);
+                    }
+                    return Ok(Replay::Gap);
                 }
                 let context = |cause| ReplayError {
                     revision: record.revision,
@@ -166,7 +213,7 @@ impl Journal {
                 current.revision = record.revision;
             }
         }
-        Ok(true)
+        Ok(Replay::Complete)
     }
 
     /// Save a durable snapshot. Standalone cleanup keeps the head event for
