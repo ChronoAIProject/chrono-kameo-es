@@ -101,7 +101,7 @@ where
 struct Durable<A> {
     journal: Journal,
     current: Option<Versioned<A>>,
-    activity: watch::Sender<()>,
+    activity: watch::Sender<Option<i64>>,
 }
 
 impl<A> Durable<A>
@@ -111,7 +111,7 @@ where
 {
     /// Opens one stream in the current Tokio runtime. Dropping it releases its idle worker.
     pub fn open(journal: Journal, prune: bool) -> Self {
-        let (activity, receiver) = watch::channel(());
+        let (activity, receiver) = watch::channel(None);
         tokio::spawn(checkpoint_when_idle::<A>(journal.clone(), prune, receiver));
         Self {
             journal,
@@ -127,7 +127,7 @@ where
         decide: impl Fn(&A) -> Result<A::Event, E>,
     ) -> Result<i64, CommandError<E>> {
         use CommandError::{Rejected, Unavailable};
-        self.activity.send_replace(());
+        self.activity.send_modify(|_| {});
         // Cancellation during append can also leave the storage outcome unknown.
         let mut cached = self.current.take();
         for _ in 0..8 {
@@ -145,6 +145,7 @@ where
             match self.journal.try_commit(current, event).await {
                 Ok(true) => {
                     let revision = current.revision;
+                    self.activity.send_replace(Some(revision));
                     self.current = cached;
                     return Ok(revision);
                 }
@@ -166,10 +167,11 @@ where
 async fn checkpoint_when_idle<A: Aggregate + Send + Sync>(
     journal: Journal,
     prune: bool,
-    mut activity: watch::Receiver<()>,
+    mut activity: watch::Receiver<Option<i64>>,
 ) {
     let mut delay = IDLE;
     loop {
+        let confirmed = *activity.borrow();
         match tokio::time::timeout(delay, activity.changed()).await {
             Ok(Ok(())) => {
                 delay = IDLE;
@@ -179,7 +181,7 @@ async fn checkpoint_when_idle<A: Aggregate + Send + Sync>(
             Err(_) => {}
         }
         delay = IDLE;
-        let more: StoreResult<bool> = journal.checkpoint::<A>(prune).await;
+        let more = journal.checkpoint_through::<A>(prune, confirmed).await;
         match more {
             Ok(true) => {}
             Ok(false) => {

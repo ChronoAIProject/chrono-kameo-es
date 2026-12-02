@@ -176,13 +176,14 @@ impl Journal {
         self.checkpoint_through::<A>(prune, None).await
     }
 
+    /// An owner can prune through its last confirmed command or queue receipt.
     pub(crate) async fn checkpoint_through<A: Aggregate>(
         &self,
         prune: bool,
-        acknowledged: Option<i64>,
+        confirmed: Option<i64>,
     ) -> StoreResult<bool> {
         let (current, previous) = self.restore::<A>().await?;
-        if current.revision == 0 || acknowledged.is_some_and(|ack| current.revision > ack) {
+        if current.revision == 0 {
             return Ok(false);
         }
         if current.revision > previous {
@@ -192,12 +193,7 @@ impl Journal {
             };
             self.0.states.save(&snapshot).await?;
         }
-        // One FIFO owner acknowledges an append before appending its successor.
-        let through = if acknowledged.is_some() {
-            current.revision
-        } else {
-            current.revision - 1
-        };
+        let through = confirmed.map_or(current.revision - 1, |rev| rev.min(current.revision));
         if prune && through > 0 {
             return self.0.events.prune(through).await;
         }

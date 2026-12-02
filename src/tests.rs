@@ -12,6 +12,132 @@ impl Aggregate for Counter {
 }
 
 #[tokio::test]
+#[ignore = "requires TEST_MONGODB_URI"]
+async fn durable_idle_prunes_confirmed_events_and_restores_claims() -> StoreResult<()> {
+    let client = mongodb::Client::with_uri_str(std::env::var("TEST_MONGODB_URI")?).await?;
+    let db = client.database(&format!("test_durable_idle_{}", ObjectId::new()));
+    let fresh = Journal::mongo(&db, "fresh")?;
+    let legacy = Journal::mongo(&db, "legacy")?;
+    let mut seed = legacy.restore::<Counter>().await?.0;
+    assert!(legacy.commit(&mut seed, 1).await?);
+    legacy.checkpoint::<Counter>(false).await?;
+    assert!(!legacy.0.events.prune(1).await?);
+    assert!(legacy.0.events.read(0, 1).await?.is_empty());
+
+    let mut first = Entity::<Counter>::open(fresh.clone(), true);
+    let mut resumed = Entity::<Counter>::open(legacy.clone(), true);
+    assert_eq!(first.execute(|_| Ok::<_, ()>(7)).await.unwrap(), 1);
+    assert_eq!(
+        resumed
+            .execute(|state| {
+                assert_eq!(state.0, 1);
+                Ok::<_, ()>(6)
+            })
+            .await
+            .unwrap(),
+        2
+    );
+    tokio::time::sleep(IDLE + std::time::Duration::from_secs(1)).await;
+    drop((first, resumed));
+
+    for (journal, revision) in [(fresh, 1), (legacy, 2)] {
+        assert_eq!(journal.0.states.load().await?.unwrap().revision, revision);
+        assert!(journal.0.events.read(0, revision).await?.is_empty());
+        let mut restarted = Entity::<Counter>::open(journal, true);
+        let duplicate = restarted
+            .execute(|state| match state.0 {
+                7 => Err("already claimed"),
+                _ => Ok(7),
+            })
+            .await;
+        assert!(matches!(
+            duplicate,
+            Err(CommandError::Rejected("already claimed"))
+        ));
+    }
+    db.drop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_MONGODB_URI"]
+async fn durable_idle_without_success_preserves_pending_redelivery() -> StoreResult<()> {
+    use crate::queue::{MemoryQueue, WriteQueue};
+    use std::num::NonZeroUsize;
+
+    let client = mongodb::Client::with_uri_str(std::env::var("TEST_MONGODB_URI")?).await?;
+    let db = client.database(&format!("test_durable_pending_{}", ObjectId::new()));
+    let journal = Journal::mongo(&db, "pending")?;
+    let queue = Arc::new(MemoryQueue::new(NonZeroUsize::MIN));
+    let record = Record {
+        revision: 1,
+        payload: "7".into(),
+    };
+    queue.enqueue(record.clone()).await?;
+    let pending = queue.receive().await?.unwrap();
+    assert!(journal.0.events.append(0, &pending.record.payload).await?);
+
+    let idle = Entity::<Counter>::open(journal.clone(), true);
+    let mut rejected = Entity::<Counter>::open(journal.clone(), true);
+    assert!(matches!(
+        rejected.execute(|_| Err::<i64, _>("already claimed")).await,
+        Err(CommandError::Rejected("already claimed"))
+    ));
+    tokio::time::sleep(IDLE + std::time::Duration::from_secs(1)).await;
+    drop((idle, rejected));
+    assert_eq!(journal.0.states.load().await?.unwrap().revision, 1);
+    assert_eq!(
+        journal.0.events.read(0, 1).await?,
+        std::slice::from_ref(&record)
+    );
+    assert!(!journal.checkpoint::<Counter>(true).await?);
+    assert_eq!(journal.0.events.read(0, 1).await?, [record]);
+    assert_eq!(queue.receive().await?, Some(pending));
+
+    let resumed = Entity::<Counter>::write_behind_with_queue(
+        journal.clone(),
+        NonZeroUsize::MIN,
+        false,
+        queue.clone(),
+    )
+    .await?;
+    resumed.flush().await?;
+    assert!(queue.receive().await?.is_none());
+    let (restored, snapshot) = journal.restore::<Counter>().await?;
+    assert_eq!((restored.revision, restored.state.0, snapshot), (1, 7, 1));
+    drop(resumed);
+    db.drop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_MONGODB_URI"]
+async fn durable_idle_does_not_prune_past_its_confirmed_revision() -> StoreResult<()> {
+    let client = mongodb::Client::with_uri_str(std::env::var("TEST_MONGODB_URI")?).await?;
+    let db = client.database(&format!("test_durable_limit_{}", ObjectId::new()));
+    let journal = Journal::mongo(&db, "counter")?;
+    let mut owner = Entity::<Counter>::open(journal.clone(), true);
+    let mut other = Entity::<Counter>::open(journal.clone(), false);
+    assert_eq!(owner.execute(|_| Ok::<_, ()>(7)).await.unwrap(), 1);
+    assert_eq!(other.execute(|_| Ok::<_, ()>(2)).await.unwrap(), 2);
+    drop(other);
+    tokio::time::sleep(IDLE + std::time::Duration::from_secs(1)).await;
+    drop(owner);
+    assert_eq!(journal.0.states.load().await?.unwrap().revision, 2);
+    assert_eq!(
+        journal.0.events.read(0, 2).await?,
+        [Record {
+            revision: 2,
+            payload: "2".into()
+        }]
+    );
+    let (restored, snapshot) = journal.restore::<Counter>().await?;
+    assert_eq!((restored.revision, restored.state.0, snapshot), (2, 9, 2));
+    db.drop().await?;
+    Ok(())
+}
+
+#[tokio::test]
 #[ignore = "requires TEST_MONGODB_URI and TEST_REDIS_URL"]
 async fn both_event_stores_recover_prune_and_keep_expected_versions() {
     let mongo = mongodb::Client::with_uri_str(std::env::var("TEST_MONGODB_URI").unwrap())
