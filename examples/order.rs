@@ -204,7 +204,7 @@ async fn main() -> StoreResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono_kameo_es::projection::ProjectionStore;
+    use chrono_kameo_es::{projection::ProjectionStore, Record};
     use mongodb::bson::oid::ObjectId;
 
     #[tokio::test]
@@ -230,20 +230,38 @@ mod tests {
         mongo_settings: &HashMap<String, String>,
         redis_settings: &HashMap<String, String>,
     ) -> StoreResult<()> {
-        let mongo_order = order_journal(db, "first", mongo_settings)?;
-        let (mut order, _) = mongo_order.restore::<Order>().await?;
-        assert!(mongo_order.commit(&mut order, Event::Shipped).await?);
-        assert!(!mongo_order.checkpoint::<Order>(true).await?);
-        assert!(mongo_order.0.events.read(0, 1).await?.is_empty());
-        assert!(mongo_order.commit(&mut order, Event::Shipped).await?);
-        assert_eq!(mongo_order.0.events.read(1, 2).await?.len(), 1);
-
         let redis_id = "redis/$.*[2]";
-        let redis_order = order_journal(db, redis_id, redis_settings)?;
-        let (mut order, _) = redis_order.restore::<Order>().await?;
-        assert!(redis_order.commit(&mut order, Event::Shipped).await?);
-        assert!(!redis_order.checkpoint::<Order>(true).await?);
-        assert!(redis_order.0.events.read(0, 1).await?.is_empty());
+        let shipped = serde_json::to_string(&Event::Shipped)?;
+        for (id, settings) in [("first", mongo_settings), (redis_id, redis_settings)] {
+            let journal = order_journal(db, id, settings)?;
+            let (mut order, _) = journal.restore::<Order>().await?;
+            // Seed history for compaction directly. Ship commands reject a second shipment.
+            assert!(journal.commit(&mut order, Event::Shipped).await?);
+            assert!(journal.commit(&mut order, Event::Shipped).await?);
+            assert!(!journal.checkpoint::<Order>(true).await?);
+            assert!(journal.0.events.read(0, 1).await?.is_empty());
+            assert_eq!(
+                journal.0.events.read(0, 2).await?,
+                [Record {
+                    revision: 2,
+                    payload: shipped.clone(),
+                }]
+            );
+
+            assert!(journal.commit(&mut order, Event::Shipped).await?);
+            assert_eq!(
+                journal.0.events.read(2, 3).await?,
+                [Record {
+                    revision: 3,
+                    payload: shipped.clone(),
+                }]
+            );
+            let (restored, snapshot) = journal.restore::<Order>().await?;
+            assert_eq!(
+                (snapshot, restored.revision, restored.state.shipped),
+                (2, 3, true)
+            );
+        }
 
         let empty = order_journal(db, "empty", mongo_settings)?;
         assert_eq!(empty.restore::<Order>().await?.0.revision, 0);
@@ -257,7 +275,7 @@ mod tests {
             .await?;
         let failure = reconcile(db, mongo_settings).await.unwrap_err();
         assert!(failure.to_string().contains(redis_id));
-        let expected = doc! {"_id":"first", "revision":2_i64, "shipped":true};
+        let expected = doc! {"_id":"first", "revision":3_i64, "shipped":true};
         assert_eq!(view.0.find_one(doc! {}).await?, Some(expected.clone()));
         assert_eq!(view.0.count_documents(doc! {}).await?, 1);
 
@@ -265,12 +283,12 @@ mod tests {
             .await?;
         assert_eq!(reconcile(db, mongo_settings).await?, 2);
         // Simulate a delayed worker publishing a revision it recovered earlier.
-        view.put("first", 1, json!({"shipped": false})).await?;
+        view.put("first", 2, json!({"shipped": false})).await?;
         assert_eq!(view.0.find_one(doc! {"_id":"first"}).await?, Some(expected));
         assert_eq!(reconcile(db, redis_settings).await?, 2);
         assert_eq!(
             view.0.find_one(doc! {"_id":redis_id}).await?,
-            Some(doc! {"_id":redis_id, "revision":1_i64, "shipped":true})
+            Some(doc! {"_id":redis_id, "revision":3_i64, "shipped":true})
         );
         assert_eq!(view.0.count_documents(doc! {}).await?, 2);
         Ok(())

@@ -1412,14 +1412,21 @@ async fn mongo_legacy_pages_recover_and_roll_over_with_concurrent_writers() {
     let (left, right) = tokio::join!(events.append(end + 1, "4"), events.append(end + 1, "5"));
     let (left, right) = (left.unwrap(), right.unwrap());
     assert_ne!(left, right);
-    let total = end + increment + if left { 4 } else { 5 };
+    let tip_increment = if left { 4 } else { 5 };
+    let total = end + increment + tip_increment;
+    let tip = [Record {
+        revision: end + 2,
+        payload: tip_increment.to_string(),
+    }];
+    // Standalone checkpointing removes older events and keeps the tip for redelivery.
     assert!(journal.checkpoint::<Counter>(true).await.unwrap());
     assert!(journal.checkpoint::<Counter>(true).await.unwrap());
     assert!(journal.checkpoint::<Counter>(true).await.unwrap());
     assert!(!journal.checkpoint::<Counter>(true).await.unwrap());
     assert_eq!(logs.count_documents(doc! {}).await.unwrap(), 1);
     assert_eq!(events.head().await.unwrap(), end + 2);
-    assert!(events.read(0, end + 2).await.unwrap().is_empty());
+    assert!(events.read(0, end + 1).await.unwrap().is_empty());
+    assert_eq!(events.read(0, end + 2).await.unwrap(), tip);
 
     // Simulate a losing writer which reaches its archive upsert after cleanup.
     logs.insert_one(doc! {
@@ -1428,7 +1435,7 @@ async fn mongo_legacy_pages_recover_and_roll_over_with_concurrent_writers() {
     })
     .await
     .unwrap();
-    assert!(events.read(0, end + 2).await.unwrap().is_empty());
+    assert_eq!(events.read(0, end + 2).await.unwrap(), tip);
     assert!(journal.checkpoint::<Counter>(true).await.unwrap());
     assert_eq!(logs.count_documents(doc! {}).await.unwrap(), 1);
     assert!(events.append(end + 2, "6").await.unwrap());

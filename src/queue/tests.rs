@@ -120,8 +120,10 @@ async fn kafka_queue_recovers_into_redis() -> StoreResult<()> {
     use rdkafka::{
         admin::{AdminClient, AdminOptions, NewTopic, TopicReplication},
         client::DefaultClientContext,
+        error::RDKafkaErrorCode,
         ClientConfig,
     };
+    use std::time::{Duration, Instant};
     let mut config = ClientConfig::new();
     config.set("bootstrap.servers", std::env::var("TEST_KAFKA_BROKERS")?);
     let topic = format!("queue-{}", ObjectId::new());
@@ -134,6 +136,29 @@ async fn kafka_queue_recovers_into_redis() -> StoreResult<()> {
         )
         .await?;
     assert!(created[0].is_ok(), "{created:?}");
+
+    // CreateTopics can succeed before the broker serves offsets for the new leader.
+    let new_topic = topic.clone();
+    let admin = tokio::task::spawn_blocking(move || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let backoff = Duration::from_millis(100);
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match admin.inner().fetch_watermarks(&new_topic, 0, remaining) {
+                Ok(_) => return Ok(admin),
+                Err(error)
+                    if error.rdkafka_error_code()
+                        == Some(RDKafkaErrorCode::NotLeaderForPartition)
+                        && deadline.saturating_duration_since(Instant::now()) > backoff =>
+                {
+                    std::thread::sleep(backoff);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    })
+    .await??;
+
     recovery(
         || async {
             Ok(Arc::new(
