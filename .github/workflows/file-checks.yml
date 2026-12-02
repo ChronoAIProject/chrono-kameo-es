@@ -1,0 +1,55 @@
+# chrono-ci: owned github-actions/v1
+name: "Template file checks"
+on:
+  push:
+    branches: ["dev","main"]
+  pull_request:
+    branches: ["dev","main"]
+  workflow_dispatch:
+    inputs:
+      base:
+        description: Full base commit OID (omit only with initial)
+        required: false
+        type: string
+      candidate:
+        description: Full candidate commit OID
+        required: true
+        type: string
+      initial:
+        description: Explicit parentless initial inventory
+        required: true
+        default: false
+        type: boolean
+permissions:
+  contents: read
+jobs:
+  check:
+    if: ${{ github.event.deleted != true }}
+    runs-on: "ubuntu-24.04"
+    timeout-minutes: 45
+    steps:
+      - name: Check out exact candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.candidate || github.sha }}
+          fetch-depth: 0
+          persist-credentials: true
+      - name: Bootstrap registered tools
+        shell: bash
+        run: |
+          'sh' '.chrono-harness/ci/bootstrap.sh'
+      - name: Canonical harness check
+        shell: bash
+        env:
+          CHRONO_CHECK_SOURCE: ci
+          CHRONO_WORKFLOW_REVISION: ${{ github.workflow_sha }}
+        run: |
+          '.chrono-harness/bin/chrono-harness' 'check'
+      - name: Preserve actual check evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: chrono-check-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ".chrono-harness/state/collection/"
+          if-no-files-found: error
+          include-hidden-files: true
