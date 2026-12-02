@@ -1,0 +1,277 @@
+{
+  "schema_version": 4,
+  "status": "active",
+  "enforcement": "enabled",
+  "runner": {
+    "path": ".chrono-harness/bin/chrono-harness",
+    "version": "0.1.31",
+    "sha256": null
+  },
+  "registries": {
+    "judges": ".chrono-harness/judges.json",
+    "projects": ".chrono-harness/projects.json",
+    "filemap": ".chrono-harness/FILEMAP.json",
+    "workflow": ".chrono-harness/workflow.json"
+  },
+  "canonical_check": {
+    "operation": "validate.delta",
+    "argv": [
+      ".chrono-harness/bin/chrono-harness",
+      "check"
+    ],
+    "profile": ".chrono-harness/ci/check.json",
+    "inputs": {
+      "local": {
+        "operation": "prepare.check.local",
+        "tool": "chrono-worktree",
+        "argv": [
+          "check-inputs",
+          "--config",
+          ".chrono-harness/worktree.json"
+        ]
+      },
+      "ci": {
+        "operation": "prepare.check.ci",
+        "tool": "chrono-ci",
+        "argv": [
+          "check-inputs",
+          "--config",
+          ".chrono-harness/ci/github.json",
+          "--event-env",
+          "GITHUB_EVENT_NAME",
+          "--payload-env",
+          "GITHUB_EVENT_PATH",
+          "--revision-env",
+          "CHRONO_WORKFLOW_REVISION",
+          "--repository-env",
+          "GITHUB_REPOSITORY"
+        ]
+      }
+    }
+  },
+  "protocol": {
+    "id": "chrono-judge/v1",
+    "timeout_seconds": 2400,
+    "stdout_limit_bytes": 67108864,
+    "encoding": "UTF-8"
+  },
+  "environment": {
+    "inherit": [
+      "PATH",
+      "HOME",
+      "TMPDIR",
+      "MISE_DATA_DIR",
+      "MISE_CACHE_DIR",
+      "MISE_STATE_DIR",
+      "MISE_TRUSTED_CONFIG_PATHS",
+      "RUSTUP_HOME",
+      "CARGO_HOME",
+      "CHRONO_CHECK_SOURCE",
+      "GITHUB_EVENT_NAME",
+      "GITHUB_EVENT_PATH",
+      "CHRONO_WORKFLOW_REVISION",
+      "GITHUB_REPOSITORY"
+    ],
+    "values": {},
+    "inputs": [],
+    "credential_environment": []
+  },
+  "facts_git": {
+    "tool": "git"
+  },
+  "input_closure": {
+    "status": "incomplete",
+    "unresolved": [
+      "Ambient tools and SDKs are not fully bound."
+    ]
+  },
+  "tools": [
+    {
+      "id": "git",
+      "program": "git",
+      "resolution": "PATH-once",
+      "version_argv": [
+        "--version"
+      ],
+      "expected_version": null
+    },
+    {
+      "id": "mise",
+      "program": "mise",
+      "resolution": "PATH-once",
+      "version_argv": [
+        "--version"
+      ],
+      "expected_version": null
+    },
+    {
+      "id": "chrono-judge-filemap",
+      "program": ".chrono-harness/bin/chrono-judge-filemap",
+      "resolution": "PATH-once",
+      "version_argv": [
+        "--version"
+      ],
+      "expected_version": null
+    },
+    {
+      "id": "chrono-judge-registration",
+      "program": ".chrono-harness/bin/chrono-judge-registration",
+      "resolution": "PATH-once",
+      "version_argv": [
+        "--version"
+      ],
+      "expected_version": null
+    },
+    {
+      "id": "chrono-judge-mixed",
+      "program": ".chrono-harness/bin/chrono-judge-mixed",
+      "resolution": "PATH-once",
+      "version_argv": [
+        "--version"
+      ],
+      "expected_version": null
+    },
+    {
+      "id": "chrono-judge-projects",
+      "program": ".chrono-harness/bin/chrono-judge-projects",
+      "resolution": "PATH-once",
+      "version_argv": [
+        "--version"
+      ],
+      "expected_version": null
+    },
+    {
+      "id": "chrono-judge-routes",
+      "program": ".chrono-harness/bin/chrono-judge-routes",
+      "resolution": "PATH-once",
+      "version_argv": [
+        "--version"
+      ],
+      "expected_version": null
+    },
+    {
+      "id": "chrono-judge-ci",
+      "program": ".chrono-harness/bin/chrono-judge-ci",
+      "resolution": "PATH-once",
+      "version_argv": [
+        "--version"
+      ],
+      "expected_version": null
+    },
+    {
+      "id": "chrono-harness",
+      "program": ".chrono-harness/bin/chrono-harness",
+      "resolution": "PATH-once",
+      "version_argv": [
+        "--version"
+      ],
+      "expected_version": null
+    },
+    {
+      "id": "sh",
+      "program": "/bin/sh",
+      "resolution": "PATH-once",
+      "version_argv": [],
+      "expected_version": null
+    },
+    {
+      "id": "chrono-worktree",
+      "program": ".chrono-harness/bin/chrono-worktree",
+      "resolution": "PATH-once",
+      "version_argv": [
+        "--version"
+      ],
+      "expected_version": null
+    },
+    {
+      "id": "chrono-ci",
+      "program": ".chrono-harness/bin/chrono-ci",
+      "resolution": "PATH-once",
+      "version_argv": [
+        "--version"
+      ],
+      "expected_version": null
+    },
+    {
+      "id": "verus",
+      "program": "verus",
+      "resolution": "PATH-once",
+      "version_argv": [
+        "--version"
+      ],
+      "expected_version": null
+    },
+    {
+      "id": "cargo",
+      "program": "cargo",
+      "resolution": "PATH-once",
+      "version_argv": [
+        "--version"
+      ],
+      "expected_version": null
+    }
+  ],
+  "semantic_fields": [],
+  "artifacts": [
+    {
+      "path": ".chrono-harness/state/",
+      "owner": "host",
+      "kind": "evidence",
+      "tracked": false
+    },
+    {
+      "path": ".chrono-harness/state/preparation/",
+      "owner": "host",
+      "kind": "check-result",
+      "tracked": false
+    },
+    {
+      "path": ".chrono-harness/bin/",
+      "owner": "host",
+      "kind": "installed-tools",
+      "tracked": false
+    },
+    {
+      "path": ".chrono-harness/state/template-proof/",
+      "owner": "host",
+      "kind": "proof-compiler-output",
+      "tracked": false
+    },
+    {
+      "path": ".chrono-harness/pr.json",
+      "owner": "host",
+      "kind": "pr-binding",
+      "tracked": false
+    },
+    {
+      "path": ".chrono-harness/pr-reminders.sqlite3",
+      "owner": "host",
+      "kind": "pr-reminder-state",
+      "tracked": false
+    },
+    {
+      "path": ".chrono-harness/pr-reminders.sqlite3-journal",
+      "owner": "host",
+      "kind": "pr-reminder-state",
+      "tracked": false
+    },
+    {
+      "path": ".chrono-harness/pr-reminders.sqlite3-wal",
+      "owner": "host",
+      "kind": "pr-reminder-state",
+      "tracked": false
+    },
+    {
+      "path": ".chrono-harness/pr-reminders.sqlite3-shm",
+      "owner": "host",
+      "kind": "pr-reminder-state",
+      "tracked": false
+    },
+    {
+      "path": "target/",
+      "owner": "kameo",
+      "kind": "build-output",
+      "tracked": false
+    }
+  ]
+}

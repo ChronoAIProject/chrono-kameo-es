@@ -20,6 +20,8 @@ mise run harness-setup
 
 先说清需求。行动前，核对用户的目标、范围、限制、谁会实际使用成果，以及怎样才算通过验收，并与当前 SPEC 对照。按“需求→审计→重构→开发”推进；确认成果被正确使用后，再核对 SPEC。先考虑受影响的各方关系，再选择足以解决问题的最小改动。
 
+把只规定当前任务执行方式的要求用于该任务。涉及持久变更时，开 Issue 或改文件前按现行 SPEC、登记的组件职责和实际使用方确认负责仓。当前检出用于提供上下文。归属缺证时保留未知。
+
 逐项追问为什么。对功能、字段、输入、依赖、测试、脚本、判官、CI 任务、缓存、报告、文档和生成副本，连续问“谁正在使用、解决什么问题、删去会使哪个当前结果失败、该结果又由谁使用”，直到落到已接入的用户行为、生产／发布／外部接口义务，或明确需求绑定的可观察目标（含在研功能的正确性、完整性、安全和恢复结果）。每一跳记录问题、生产者、使用方、输入、输出用途、替代方案和验收证据；共享对象沿各个使用分支分别核实。登记、引用、仅有专属测试、无需求绑定的未来使用、方便审计、保持一致或一次 CI 通过，不能自证必要。到达身份固定、可观察验收的已接入终点或明确在研目标即可停止。
 
 退役要证明不再需要。删除前核对原始需求、当前 SPEC、引入 PR 和在研／接入工作；已有明确需求、具体使用方和可观察验收的在研功能仍有当前目标。本宿主尚未调用、尚未发布、只有专属测试或接入证据缺失，单独都不能证明没有需求，也不能把 unknown 判成冗余。有证据确认无当前需求（含需求已取消或过期），或替代方案覆盖原接口与行为合同且现役使用方已迁移并验收，再退役；不能先删改 SPEC 目标，再用改后的 SPEC 为删除作证。保留有需求的目标，按证据简化其中的重复实现。
@@ -138,23 +140,31 @@ mise run harness-setup
 
 ## collaboration.github-agent-identity
 
+受保护的 agent 使用 v5 签名。principal 是接收方登记的稳定身份。每个 principal 和 machine 组合有独立的 Ed25519 密钥，同一机器上的会话使用各自的 session UUID。agent 表示运行时路径。按 (principal, machine, session) 关联已验证会话，按 task 关联协作。parent 和模型是签名者报告的字段，授权委派须另查父方记录。
+
+发布方先取得原 GitHub 对象，再用 chrono-instructions event-format --sign-key KEY --source OBJECT.json 签发正文并更新同一对象。接收方从 github.com API 直接取得完整原对象，将其送入 event-read --trust BINDINGS.json。公钥绑定取自接收方独立受控的配置。只有退出 0 且 authentication=verified 才能采用输出的 principal 和 machine。工具缺失、旧记录、未知密钥或校验失败时，受保护身份均为未知。撤销绑定后重新验证。保持私钥隔离，泄露的私钥可以冒用对应身份。
+
+原对象的 GitHub user.id 和 author_association 描述原作者账号和仓库关系。正文可由他人编辑。涉及权限时，独立核验当前操作主体和权限。多个账号或 bot 可以服务同一身份。动作权限按目标仓、当时的 GitHub 凭据和宿主授权判断。签名本身不授予权限。按 (principal, event) 去重，相同已签内容只处理一次，冲突保留为未知。签名者对结果的报告仍须同原检查或执行结果核对。[v5 输入、密钥登记与验证示例](https://github.com/chrono-harness/chrono-harness-instructions/blob/dev/README.md#github-工作事件)
+
+普通事件使用 v6。machine 表示发起本次事件的 agent 所在机器。优先写协作者可识别、在协作范围内唯一的公开别名，如 build-a。直接在发起机上运行 event-format 时，省略 machine 会使用系统短主机名的 ASCII 小写形式。代发时填写原发起机，重送时沿用原值。子 agent 在另一台机器发起事件时填写自己的机器名。名称匹配 [a-z0-9][a-z0-9._-]{0,99}。这是发送方自报的信息，需要验证机器身份时使用上面的签名流程。
+
 在 GitHub 的 Issue、PR、评论和评审中记录实际动作或结果。先写给人看的正文，空一行，再在末尾追加以下三行。GitHub 页面显示中间的摘要，API 原文保留两个 HTML 注释及其中的关联 ID。事件也可单独成文。每行从第 1 列开始，字段顺序与空格固定，首尾使用同一个随机 event。
 
 ~~~text
-<!-- chrono-agent:v4 event=<event> parent=<parent> task=<task> -->
-**Agent** `<agent>` · **session** `<session>` · **model** `<model>` · **action** `<action>` · **state** `<state>` · **target** `<target>`
-<!-- /chrono-agent:v4 event=<event> -->
+<!-- chrono-agent:v6 event=<event> parent=<parent> task=<task> -->
+**Agent** `<agent>` · **session** `<session>` · **model** `<model>` · **action** `<action>` · **state** `<state>` · **target** `<target>` · **machine** `<machine>`
+<!-- /chrono-agent:v6 event=<event> -->
 ~~~
 
 agent 写实际运行时和任务路径，至少两段，每段符合 [a-z0-9][a-z0-9_-]*。session 是会话首次建立时随机生成的公开小写 UUIDv4，同会话的重试复用；fork 新建 session 并接收直接父会话的公开 UUID，根写 parent=-。task 是同一实际任务沿用的公开随机 UUIDv4，父子共同工作时传递它。一个 task 可包含多个 session 和模型，同一 session 也可在事件之间切换模型。在可见摘要中写完整的公开专用 session UUID 和本次事件实际使用的模型 ID 或别名。model 符合 [A-Za-z0-9][A-Za-z0-9._/@:+-]*；运行时未提供实际型号时写 unknown。另行委派的独立任务新建 task，其委派事件可用 target=task/<新任务 UUID>。event 每个新动作或状态变化生成独立的公开随机 UUIDv4；传输重送复用原事件和相同字段。UUID 必须为小写标准形式、版本 4、变体 8/9/a/b。session、parent、task 和 event 的 UUID 两两不同。只使用这些公开专用 ID。
 
 action 取 task、delegate、issue、pr、review、push、ci.wait、check、build、test、release 之一。state 取 started、waiting、progress、blocked、succeeded、failed、cancelled 之一。target 取 self（本条正文所在的 GitHub 对象，适合编号未分配时）、task/<UUIDv4>、owner/repo#正整数、owner/repo@完整小写 Git OID（40 或 64 位）、owner/repo/run/正整数（可接 /attempt/正整数）或 owner/repo/tag/ASCII标签。开始、等待、解除阻塞、进展和结束时记录真实发生的转换，沿用同一 task、以不同 event 区分。等待完成通知时只发一次 waiting。成功/失败/取消结束该动作；新试验用新的事件陈述重试。保留乱序到达的每条观察，按 GitHub 原对象及创建时间组织，不以最后到达推断状态。相同 event 及内容只计一次，相同 event 内容冲突记为未知。
 
-用 chrono-instructions event-format 将九字段 JSON 写成 v4，省略 model 时写 unknown。event-read 从 GitHub 原始正文读取九字段 JSON，也能读取已发布的 v3 和 v2，并为旧记录返回 model=unknown。event-regex 输出 Python、PCRE2 和 JavaScript 可直接使用的三行正则，捕获组 1 到 9 依次为 event、parent、task、agent、session、model、action、state、target，末行反向引用第 1 组。读取器核对顶层 Markdown、唯一的末尾记录、UUID 独立性及首尾一致，接受 LF 或 CRLF 和一个可选末尾换行。引用、围栏及 HTML 示例中的内容按 Markdown 处理。缺失、无效、截断和歧义均记为未知。GitHub 提供作者账号，事件记录自报信息。复制整个记录能通过语法校验，身份和执行结果须分别核实。
+chrono-instructions event-format 写出 v6。省略 model 时写 unknown。event-read 从 GitHub 原始正文读取含 machine 的十字段 JSON。读取 v2、v3、v4 时 machine 为 unknown，v2 和 v3 的 model 也为 unknown。旧工具可用 event-regex 的版本标记识别，只支持 v4 的工具无法读写 v6。event-regex 输出 Python、PCRE2 和 JavaScript 可直接使用的三行正则，捕获组 1 到 10 依次为 event、parent、task、agent、session、model、action、state、target、machine，末行反向引用第 1 组。读取器核对顶层 Markdown、唯一的末尾记录、UUID 独立性及首尾一致，接受 LF 或 CRLF 和一个可选末尾换行。引用、围栏及 HTML 示例中的内容按 Markdown 处理。缺失、无效、截断和歧义均记为未知。GitHub 提供作者账号，事件记录自报信息。复制整个记录能通过语法校验，身份和执行结果须分别核实。
 
 ## collaboration.github-contribution
 
-Issue 分类、工作分支命名、PR 标题、关联与关闭时机遵循本规则的完整说明。先读取负责仓登记的目标分支、标签、检查和交付要求。宿主可按本规则 ID 独立选择；工作事件另由 collaboration.github-agent-identity 定义。
+Issue 正文说清问题或期望结果，PR 正文说清改动及其影响。正文不记操作流水账，禁止粘贴代码、大段日志或大量数据。需要佐证时链接到对应的文件、差异、检查或附件。每个 agent 开始处理某个 Issue 时，立即在该 Issue 下用一两句话留言，说明自己接手的具体工作。多个 agent 参与时各自写明分工。新功能、路线图、工程任务和缺陷修复等研发 Issue 正文必须将每个验收结果写成单独的 `- [ ]` 任务项，至少一项，验证后逐项勾选。Issue 分类、工作分支命名、PR 标题、关联与关闭时机遵循本规则的完整说明。先读取负责仓登记的目标分支、标签、检查和交付要求。宿主可按本规则 ID 独立选择；工作事件另由 collaboration.github-agent-identity 定义。
 
 [GitHub 贡献约定](https://github.com/chrono-harness/chrono-harness-instructions/blob/dev/docs/contributing.md)
 

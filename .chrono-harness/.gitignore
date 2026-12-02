@@ -1,3 +1,5 @@
 /pr-reminders.sqlite3*
 /pr.json
 /state/tool-selection/versions.toml
+/state/
+/bin/
