@@ -53,3 +53,7 @@ uvx --from copier==9.19.1 copier update --defaults --vcs-ref :current: --answers
 要保留依赖更新 PR 并手动合并，在数据文件中设置 `dependabot_auto_merge: false`。要停用定期版本更新，设置 `dependabot_updates: []`。检查并提交生成的 `.github/dependabot.yml`、`.github/workflows/dependabot-auto-merge.yml` 和模板答案的变更。GitHub 的安全更新可在仓库设置中单独管理。
 
 本仓在 [FILEMAP.json](FILEMAP.json) 中登记逐文件依赖和检查。业务输入、使用方和成本见[实现说明](../docs/storage-contracts.md)。
+
+### Rust 合约检查
+
+PR 的 `contract` 和合入 main 后的同名检查会报告四服务合约的结果。修改已登记的 Rust 合约输入或运行步骤时，可在 `Run four service contracts` 中查看 MongoDB、Redis、Kafka 和 Elasticsearch 的执行结果。仅修改与合约无关的已登记文件时，选择作业会列出本次比较的提交和跳过原因。登记缺失会使检查失败。
