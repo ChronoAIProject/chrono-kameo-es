@@ -44,7 +44,7 @@ Entity.execute
 在业务项目中运行以下命令安装 Git 发行版。Cargo.lock 固定实际采用的提交。
 
 ```sh
-cargo add chrono-kameo-es --git https://github.com/ChronoAIProject/chrono-kameo-es --tag v0.3.2
+cargo add chrono-kameo-es --git https://github.com/ChronoAIProject/chrono-kameo-es --tag v0.4.0
 ```
 
 ```rust,ignore
@@ -82,6 +82,10 @@ WRITE_QUEUE_PROVIDER=kafka WRITE_QUEUE_KAFKA_BROKERS=127.0.0.1:9092 \
 
 `EventStore` 提供按预期版本追加、分页读取、查询末尾版本和清理。`StateStore` 保存带版本的快照。`Journal::mongo` 使用已有数据库作为两种存储，支持单节点 MongoDB 及副本集。默认等待多数派写入日志确认。
 
+MongoDB EventStore 的单条载荷上限由 `mongo_event_max_payload_bytes(stream)` 给出。按序列化后的 UTF-8 字节计数，例如 JSON 字符串的引号和转义也计入。函数从 MongoDB 的 16 MiB BSON 文档上限扣除流 ID 和事件页所需的字段开销。超限时，`EventStore::append` 在写日志前返回可从 `StoreResult` 的错误中向下转型得到的 `MongoEventTooLarge`。调用方可用同一预期版本提交较小事件。该上限适用于 MongoDB 的事件载荷。快照仍受 MongoDB 的文档上限约束。
+
+MongoDB 事件页最多容纳 256 条事件。加入下一条事件会超过 BSON 上限时提前换页，回放按版本继续。新版本可直接恢复 v0.3.0 的归档页、活跃页和快照，已有记录按原载荷读取。接续写入同一条流前，请将写入方和回放方都更新到支持新页布局的版本。
+
 需要 Redis Streams 时，用 `Journal(providers(&db, stream, &settings)?)` 打开同一接口。在 settings 中指定 `EVENT_STORE_PROVIDER=redis` 和 `REDIS_URL`。`STATE_STORE_PROVIDER=mongo` 是默认值。使用开启 AOF、配置 noeviction 的 Redis 7.2+。确认追加使用同一连接的 XADD 和 WAITAOF。`REDIS_AOF_REPLICAS` 可增加必须刷盘的副本数，默认 0。部署自动故障切换时需要提升包含已确认写入的副本。同一逻辑流的所有进程应连接同一组存储。快照集合记录事件存储实现，配置冲突会返回错误。
 
 Redis 的 `EventStore::head` 和 `read` 报告可见数据，追加确认超时后也可能读到该条记录。恢复、命令决策和快照以已有持久快照及通过当前 AOF 确认要求的后续事件为准。确认条件不足时，恢复和检查点返回错误。持有原事件的调用方可以用 `EventStore::confirmed` 核对同版载荷，写回队列重开时会自动核对。清理只处理快照已覆盖且通过存储确认的事件。旧快照可作为恢复起点，即使覆盖的日志已经清理。
@@ -96,7 +100,7 @@ Redis 的 `EventStore::head` 和 `read` 报告可见数据，追加确认超时�
 
 ## 构建查询投影
 
-命令成功后可将流 ID 交给独立的投影任务。任务对该流调用一次 `project`，把最新可恢复状态映射为查询文档。投影以稳定的文档 ID 和事件版本更新，同一任务可重试，较慢的任务无法覆盖较新版本。业务应包含重启后重新投递或枚举流的入口。若进程在命令提交后、投递任务前退出，后台对账可以再次调用同一个函数。库不保证消息从业务队列到索引的投递；消费进度由接入的队列负责。
+命令成功后可将流 ID 交给独立的投影任务。任务对该流调用一次 `project`，把最新可恢复状态映射为查询文档。投影以稳定的文档 ID 和事件版本更新，同一任务可重试，较慢的任务无法覆盖较新版本。业务负责重启后重新投递或枚举流。通过队列投递投影任务时，业务消费者在 `project` 成功后确认该任务。
 
 ```rust,ignore
 let target = MongoProjection(db.collection("orderSummary"));
@@ -111,6 +115,30 @@ journal.project::<Order>(&target, "42", |order| json!({"shipped": order.shipped}
 ```
 
 投影可见性是最终一致的。需要读后立即验证的业务从命令结果或权威存储读取。权限检查也应使用权威状态。想投影已经被清理的历史字段时，需事先将字段纳入可恢复的状态，或保留完整事件。变更投影结构时建立新集合或索引，重建后切换读侧。
+
+### 补回订单查询文档
+
+在空的 MongoDB 演示数据库中提交两笔订单。只投影 `first`，用第二次 `ship` 成功后直接退出模拟提交后漏掉投影。
+
+```sh
+export MONGODB_URI=mongodb://127.0.0.1:27017/orders_reconcile_demo
+export EVENT_STORE_PROVIDER=mongo ORDER_WRITE_MODE=durable
+cargo run --locked --example order -- ship first
+cargo run --locked --example order -- project first
+cargo run --locked --example order -- ship missed
+mongosh --quiet "$MONGODB_URI" --eval 'EJSON.stringify(db.orderSummary.find().sort({_id: 1}).toArray())'
+```
+
+此时查询只返回 `{"_id":"first","revision":1,"shipped":true}`。`reconcile` 从同一个 MongoDB 数据库的 `stateSnapshots` 读取已绑定的 `order/` 流 ID，按绑定选择 MongoDB 或 Redis 事件库。Redis 订单使用写入时连接的 `REDIS_URL`。命令对每个流从快照和后续事件恢复，通过相同的 `project` 写入 `orderSummary`。版本为 0 的空流不生成查询文档。
+
+```sh
+cargo run --locked --example order -- reconcile
+mongosh --quiet "$MONGODB_URI" --eval 'EJSON.stringify(db.orderSummary.find().sort({_id: 1}).toArray())'
+```
+
+命令输出 `Reconciled 2 orders`。查询返回 `first` 和 `missed`，两条文档的 `revision` 都是 `1`，`shipped` 都是 `true`。
+
+订单应用在 MongoDB 确认每次投影写入后继续，整轮完成才成功退出。中途退出或失败时，重新执行 `reconcile` 会从头扫描。已写入的文档保留，等版本或更低版本的投影无须替换它们。再次运行也能覆盖上一轮扫描期间新提交的订单。
 
 ## 部署与验收
 

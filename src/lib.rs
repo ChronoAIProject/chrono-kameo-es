@@ -16,6 +16,7 @@ pub mod queue;
 
 mod mongo;
 mod redis;
+pub use mongo::{mongo_event_max_payload_bytes, MongoEventTooLarge};
 #[cfg(test)]
 mod tests;
 
@@ -33,6 +34,8 @@ pub trait EventStore: Send + Sync {
     /// The visible head. Its events may still need confirmation before replay.
     async fn head(&self) -> StoreResult<i64>;
     /// False means another writer won. Success requires a durable append.
+    /// MongoDB checks [mongo_event_max_payload_bytes] before writing and
+    /// returns [MongoEventTooLarge] for payloads above the limit.
     async fn append(&self, expected: i64, payload: &str) -> StoreResult<bool>;
     /// One ordered page of visible records in the range (after, through].
     async fn read(&self, after: i64, through: i64) -> StoreResult<Vec<Record>>;
