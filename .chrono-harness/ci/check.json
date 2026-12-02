@@ -31,6 +31,12 @@
     "registration_config": ".chrono-harness/config.json",
     "facts_config": ".chrono-harness/config.json",
     "units": {
+      "contract-selection": {
+        "tests": [
+          "test:contract-selection-tests"
+        ],
+        "report_path": ".chrono-harness/state/contract-selection/check.json"
+      },
       "setup": {
         "tests": [
           "test:setup-proof"

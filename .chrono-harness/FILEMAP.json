@@ -90,6 +90,22 @@
       }
     },
     {
+      "path": ".chrono-harness/ci/contract-selection.py",
+      "owner": "contract-selection",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:contract-selection-tests"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:kameo-tests"
+        }
+      ]
+    },
+    {
       "path": ".chrono-harness/ci/github.json",
       "owner": "host",
       "surface": "judge-policy",
@@ -104,6 +120,18 @@
         "role": "data",
         "roots": []
       }
+    },
+    {
+      "path": ".chrono-harness/ci/test_contract_selection.py",
+      "owner": "contract-selection-tests",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:contract-selection-tests"
+        }
+      ]
     },
     {
       "path": ".chrono-harness/config.json",
@@ -473,7 +501,16 @@
       "owner": "host",
       "surface": "product",
       "cost": "unmeasured",
-      "edges": []
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:contract-selection-tests"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:kameo-tests"
+        }
+      ]
     },
     {
       "path": ".gitignore",
@@ -745,6 +782,13 @@
   ],
   "project_edges": [],
   "execution_plans": {
+    "test:contract-selection-tests": {
+      "operations": [
+        "test.contract-selection"
+      ],
+      "timeout_seconds": 30,
+      "output_limit_bytes": 65536
+    },
     "test:setup-proof": {
       "operations": [
         "prepare.setup-proof",
@@ -772,6 +816,10 @@
     }
   },
   "test_costs": [
+    {
+      "test": "contract-selection-tests",
+      "cost": "unmeasured"
+    },
     {
       "test": "setup-proof",
       "cost": "unmeasured"
