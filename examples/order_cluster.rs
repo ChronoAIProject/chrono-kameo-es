@@ -252,7 +252,14 @@ async fn run(name: &str, peer: PeerId, database: Database) -> StoreResult<()> {
 #[tokio::main]
 async fn main() -> StoreResult<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    let (name, listen, seed) = match args.as_slice() {
+    run_node(&args, std::env::var("MONGODB_URI")).await
+}
+
+async fn run_node(
+    args: &[String],
+    mongo_uri: Result<String, std::env::VarError>,
+) -> StoreResult<()> {
+    let (name, listen, seed) = match args {
         [name, listen] => (name, listen, None),
         [name, listen, seed] => (name, listen, Some(seed.parse()?)),
         _ => return Err("usage: order_cluster NODE LISTEN_MULTIADDR [SEED_MULTIADDR]".into()),
@@ -260,7 +267,7 @@ async fn main() -> StoreResult<()> {
     if !valid_name(name) {
         return Err("invalid node name".into());
     }
-    let client = Client::with_uri_str(std::env::var("MONGODB_URI")?).await?;
+    let client = Client::with_uri_str(mongo_uri?).await?;
     let database = client
         .default_database()
         .ok_or("include a database in MONGODB_URI")?;
@@ -284,6 +291,10 @@ async fn main() -> StoreResult<()> {
     shutdown?;
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "order_cluster/regressions.rs"]
+mod regressions;
 
 #[cfg(test)]
 mod tests {
