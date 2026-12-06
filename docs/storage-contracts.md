@@ -6,7 +6,7 @@
 | Write-behind queues | `src/queue/mod.rs`, `src/queue/redis.rs`, `src/queue/kafka.rs`, `src/queue/tests.rs` | Entity admission and restart use the chosen FIFO. Journal confirmation precedes consumption acknowledgement. Contract tests exercise the memory, Redis Streams and Kafka implementations. |
 | Read models | `src/projection.rs` | Workers map a recovered aggregate to a query document. MongoDB and Elasticsearch compare the stream revision before replacing it. |
 | Adoption | `README.md`, `examples/order.rs`, `examples/order_cluster.rs`, `examples/order_cluster/network.rs`, `examples/support/order.rs`, `spec/catalog.json` | Developers select CRUD or event sourcing, run a Kameo command, and rebuild the order query index from MongoDB stream bindings and the corresponding event stores. |
-| Validation | `src/tests.rs`, `src/modes_tests.rs`, `.github/workflows/library.yml` | The Rust contract suite uses real MongoDB, AOF Redis, Kafka and Elasticsearch services. Run the commands in the README. CI startup and storage costs have not been measured. |
+| Validation | `src/tests.rs`, `src/modes_tests.rs`, `examples/order_cluster/regressions.rs`, `examples/order_cluster/regressions/mongo_link.rs`, `.github/workflows/library.yml` | The Rust contract suite uses real MongoDB, AOF Redis, Kafka and Elasticsearch services. Run the commands in the README. CI startup and storage costs have not been measured. |
 
 ## 双节点订单示例
 
@@ -15,6 +15,8 @@
 订单聚合持有 `Entity::open`，在首次命令时恢复共享 MongoDB 中的同一条事件流。采用相同名单的入口会选择相同宿主。名单变化期间，两个进程可能拥有同一订单的内存实例。它们按日志预期版本提交，冲突的一方按更新后的状态重算。重复发货由订单自己的状态规则拒绝。
 
 演练由操作者关闭旧宿主并更新名单。只对当前名单内的实例发消息。远程调用失败时保留错误供调用者核对，尤其是等待回复超时后，日志仍可能已有该命令产生的事件。
+
+四服务合约作业会启动两个真实的示例进程，覆盖错误种子、无效名单、名称查找、并发激活、名单分歧、旧节点强制退出和 MongoDB 连接中断。MongoDB 中断通过测试本地的 TCP 转发器注入，数据库由 `TEST_MONGODB_URI` 提供。测试核对返回状态和事件版本。
 
 ## 持久化提交的成本
 
