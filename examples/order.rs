@@ -1,7 +1,6 @@
 //! Run without arguments for an in-memory order. Persistent commands use MONGODB_URI.
 use chrono_kameo_es::{
-    projection::MongoProjection, providers, queue, Aggregate, CommandError, Entity, Journal,
-    StoreResult,
+    projection::MongoProjection, providers, queue, CommandError, Entity, Journal, StoreResult,
 };
 use kameo::{
     actor::{ActorRef, Spawn},
@@ -16,49 +15,29 @@ use mongodb::{
     },
     Client, Database, IndexModel,
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::json;
 use std::{collections::HashMap, num::NonZeroUsize, ops::Range, time::Duration};
 
 // In simple (binary) collation, this range contains exactly the order namespace.
 const ORDER_STREAMS: Range<&str> = "order/".."order0";
 
-#[derive(Default, Serialize, Deserialize)]
-struct Order {
-    shipped: bool,
-}
-#[derive(Serialize, Deserialize)]
-enum Event {
-    Shipped,
-}
-impl Aggregate for Order {
-    type Event = Event;
-    fn apply(&mut self, event: Event) -> StoreResult<()> {
-        match event {
-            Event::Shipped => self.shipped = true,
-        }
-        Ok(())
-    }
-}
+#[path = "support/order.rs"]
+mod model;
+#[cfg(test)]
+use model::Event;
+use model::Order;
+
 #[derive(Actor)]
 struct OrderActor(Entity<Order>);
 struct Ship;
 impl Message<Ship> for OrderActor {
     type Reply = Result<i64, String>;
     async fn handle(&mut self, _: Ship, _: &mut Context<Self, Self::Reply>) -> Self::Reply {
-        self.0
-            .execute(|state| {
-                if state.shipped {
-                    Err("already shipped")
-                } else {
-                    Ok(Event::Shipped)
-                }
-            })
-            .await
-            .map_err(|e| match e {
-                CommandError::Rejected(reason) => reason.to_owned(),
-                CommandError::Unavailable(err) => err.to_string(),
-            })
+        self.0.execute(Order::ship).await.map_err(|e| match e {
+            CommandError::Rejected(reason) => reason.to_owned(),
+            CommandError::Unavailable(err) => err.to_string(),
+        })
     }
 }
 

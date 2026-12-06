@@ -19,6 +19,36 @@ Accepted revision 1
 
 退出后这笔订单随进程释放。业务代码可直接用 `Entity::<Order>::memory()` 和同一个 `execute` 接口。要让指定订单跨重启保留，请提供带数据库名的 `MONGODB_URI`，然后运行 `cargo run --locked --example order -- ship 42`。在默认持久化模式下，缺少连接配置会在接受订单前报错。[0.4.x 冻结范围与路线图](#04x-冻结范围与路线图)
 
+## 双节点订单示例
+
+用两个终端连接同一个 MongoDB 数据库。选择一个空的示例数据库，两个节点使用相同的连接字符串。第一个终端运行以下命令。
+
+```sh
+export MONGODB_URI=mongodb://127.0.0.1:27017/cluster_orders_demo
+cargo run --locked --example order_cluster -- east /ip4/127.0.0.1/tcp/0
+```
+
+它会打印 `node=east peer=… listen=…`。复制 `listen=` 后面包括 `/p2p/…` 的完整地址，在第二个终端启动 `west`。这里的 `EAST_LISTEN` 是第一个进程打印的地址。
+
+```sh
+export MONGODB_URI=mongodb://127.0.0.1:27017/cluster_orders_demo
+cargo run --locked --example order_cluster -- west /ip4/127.0.0.1/tcp/0 EAST_LISTEN
+```
+
+在两个示例终端都输入 `members east=EAST_PEER west=WEST_PEER`，把两个占位符替换成各自的 `peer=` 值。下面的命令在示例的标准输入中运行。
+
+| 在哪个终端输入 | 命令 | 预期结果 |
+| --- | --- | --- |
+| west | `owner 42` | 两节点名单下的分片选择是 `owner=east`。 |
+| west | `ship 42` | 查找未命中，远程激活 east 的 Actor。输出含 `route=activate host=east` 和 `accepted revision=1`。 |
+| west | `ship 42` | 找到同一个 east Actor，输出含 `route=lookup host=east` 和 `already shipped`。 |
+| east | `quit` | 原宿主退出。 |
+| west | `members west=WEST_PEER` | 移除已退出节点，输出 `members updated`。 |
+| west | `ship 42` | west 激活新 Actor，从 MongoDB 恢复订单并拒绝再次发货。输出含 `route=activate host=west` 和 `already shipped`。 |
+| west | `revision 42` | 输出 `revision=1`。 |
+
+两个终端也可以同时对一笔新订单执行 `ship`。名单一致时，首次激活都去同一个节点，宿主对同一 ID 复用 Actor。节点名单由示例操作者配置，故障演练通过停止旧进程和更新名单触发。示例使用 `Entity::open` 的持久化优先模式。写回队列仍按原有的单写者规则交接。[实现与行为边界](docs/storage-contracts.md#双节点订单示例)
+
 ## 写入、索引与扩容选型表
 
 先选**哪一步完成后可以向调用方返回成功**，再选事件存放位置和读侧索引。每行是一套可直接采用的组合。

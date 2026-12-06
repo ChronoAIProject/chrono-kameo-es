@@ -24,8 +24,16 @@ redis = { version = "1", default-features = false, features = ["tokio-rustls-com
 reqwest = { optional = true, version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 
 [dev-dependencies]
-kameo = { version = "0.22", default-features = false, features = ["macros"] }
+futures = "0.3"
+kameo = { version = "0.22", default-features = false, features = ["macros", "remote"] }
+# Match libp2p in the published kameo 0.22.2 crate.
+libp2p = { version = "0.56", features = ["identify", "macros", "noise", "tcp", "tokio", "yamux"] }
+sha2 = "0.11"
 
 [[example]]
 name = "order"
+test = true
+
+[[example]]
+name = "order_cluster"
 test = true
