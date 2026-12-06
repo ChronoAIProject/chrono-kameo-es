@@ -5,8 +5,16 @@
 | Event sourcing | `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `src/lib.rs`, `src/journal.rs`, `src/entity.rs`, `src/write_behind.rs`, `src/providers.rs`, `src/mongo.rs`, `src/redis.rs` | Applications submit commands for a named stream. Durable commands stage the fold and publish state after the append is confirmed. The journal restores, snapshots and optionally trims covered events. |
 | Write-behind queues | `src/queue/mod.rs`, `src/queue/redis.rs`, `src/queue/kafka.rs`, `src/queue/tests.rs` | Entity admission and restart use the chosen FIFO. Journal confirmation precedes consumption acknowledgement. Contract tests exercise the memory, Redis Streams and Kafka implementations. |
 | Read models | `src/projection.rs` | Workers map a recovered aggregate to a query document. MongoDB and Elasticsearch compare the stream revision before replacing it. |
-| Adoption | `README.md`, `examples/order.rs`, `spec/catalog.json` | Developers select CRUD or event sourcing, run a Kameo command, and rebuild the order query index from MongoDB stream bindings and the corresponding event stores. |
+| Adoption | `README.md`, `examples/order.rs`, `examples/order_cluster.rs`, `examples/order_cluster/network.rs`, `examples/support/order.rs`, `spec/catalog.json` | Developers select CRUD or event sourcing, run a Kameo command, and rebuild the order query index from MongoDB stream bindings and the corresponding event stores. |
 | Validation | `src/tests.rs`, `src/modes_tests.rs`, `.github/workflows/library.yml` | The Rust contract suite uses real MongoDB, AOF Redis, Kafka and Elasticsearch services. Run the commands in the README. CI startup and storage costs have not been measured. |
+
+## 双节点订单示例
+
+每个进程运行一个显式连接种子的 libp2p Swarm 和一个订单宿主 Actor。调用入口先按订单 ID 查找已注册的 Actor，并按当前名单过滤 Peer ID。查找未命中时，各入口对订单 ID 和稳定节点名计算相同的 rendezvous 哈希。目标宿主的邮箱串行处理激活，复用已有的订单 Actor。宿主回传 Actor 引用，调用入口直接发命令。
+
+订单聚合持有 `Entity::open`，在首次命令时恢复共享 MongoDB 中的同一条事件流。采用相同名单的入口会选择相同宿主。名单变化期间，两个进程可能拥有同一订单的内存实例。它们按日志预期版本提交，冲突的一方按更新后的状态重算。重复发货由订单自己的状态规则拒绝。
+
+演练由操作者关闭旧宿主并更新名单。只对当前名单内的实例发消息。远程调用失败时保留错误供调用者核对，尤其是等待回复超时后，日志仍可能已有该命令产生的事件。
 
 ## 持久化提交的成本
 
