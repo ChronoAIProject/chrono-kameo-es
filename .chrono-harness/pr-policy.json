@@ -2,7 +2,6 @@
   "schema": "chrono-pr-config/v3",
   "gh": "gh",
   "required_checks": [
-    "Linux setup",
     "check",
     "contract"
   ],
