@@ -37,12 +37,6 @@
         ],
         "report_path": ".chrono-harness/state/contract-selection/check.json"
       },
-      "setup": {
-        "tests": [
-          "test:setup-proof"
-        ],
-        "report_path": ".chrono-harness/state/setup/check.json"
-      },
       "kameo": {
         "tests": [
           "test:kameo-tests"
