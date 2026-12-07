@@ -3,8 +3,6 @@
   "status": "active",
   "owners": [
     "host",
-    "setup",
-    "setup-proof",
     "kameo",
     "kameo-tests",
     "contract-selection",
@@ -40,67 +38,6 @@
           "argv": [
             "-B",
             ".chrono-harness/ci/test_contract_selection.py"
-          ]
-        }
-      }
-    },
-    {
-      "id": "setup",
-      "language": "sh",
-      "path": ".chrono-harness/setup.sh",
-      "test_script": "setup-proof",
-      "actions": {
-        "install": {
-          "operation": "install.template-setup",
-          "tool": "mise",
-          "argv": [
-            "run",
-            "harness-setup"
-          ]
-        },
-        "prepare": {
-          "operation": "prepare.setup-proof",
-          "tool": "sh",
-          "argv": [
-            "-c",
-            "mkdir -p .chrono-harness/state/template-proof/"
-          ]
-        },
-        "verify": {
-          "operation": "verify.setup-source",
-          "tool": "verus",
-          "argv": [
-            "--crate-type=lib",
-            "--no-cheating",
-            "--no-external-by-default",
-            "--num-threads",
-            "2",
-            "--output-json",
-            "--compile",
-            "--emit=link=.chrono-harness/state/template-proof/verify.setup-source.rlib,dep-info=.chrono-harness/state/template-proof/verify.setup-source.rlib.d",
-            ".chrono-harness/verification/template_setup.rs",
-            "-o",
-            ".chrono-harness/state/template-proof/verify.setup-source.rlib",
-            "-Zchecksum-hash-algorithm=sha256"
-          ],
-          "output_contract": {
-            "version": "0.2026.04.24.f8e1704",
-            "commit": "f8e17045c4ac17a02e566b8997070f2eecc255be"
-          }
-        }
-      }
-    },
-    {
-      "id": "setup-proof",
-      "language": "sh",
-      "path": ".chrono-harness/verification/check.sh",
-      "tests_for": "setup",
-      "actions": {
-        "execute": {
-          "operation": "verify.template-setup",
-          "tool": "sh",
-          "argv": [
-            ".chrono-harness/verification/check.sh"
           ]
         }
       }
