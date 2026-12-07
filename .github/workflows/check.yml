@@ -4,6 +4,7 @@ permissions:
   contents: read
 jobs:
   setup:
+    if: vars.CHRONO_TEMPLATE_SETUP_CI == 'true'
     name: ${{ matrix.runner == 'ubuntu-24.04' && (github.event_name == 'pull_request' && 'Linux setup' || 'Push setup') || 'macOS setup' }}
     runs-on: ${{ matrix.runner }}
     strategy:
