@@ -393,6 +393,12 @@ impl Node {
     }
 
     pub(super) fn line(&self) -> StoreResult<String> {
+        let line = self.read_line()?;
+        println!("{} > {line}", self.name);
+        Ok(line)
+    }
+
+    fn read_line(&self) -> StoreResult<String> {
         let deadline = Instant::now() + DEADLINE;
         loop {
             let line = self
@@ -406,7 +412,6 @@ impl Node {
                 continue;
             }
             if !line.trim().is_empty() {
-                println!("{} > {line}", self.name);
                 return Ok(line);
             }
         }
@@ -423,10 +428,20 @@ impl Node {
 
     pub(super) fn send(&mut self, input: &str) -> StoreResult<()> {
         println!("{} < {input}", self.name);
+        self.write_line(input)
+    }
+
+    fn write_line(&mut self, input: &str) -> StoreResult<()> {
         let stdin = self.child.stdin.as_mut().expect("stdin is piped");
         writeln!(stdin, "{input}")?;
         stdin.flush()?;
         Ok(())
+    }
+
+    pub(super) fn expect_quiet(&mut self, input: &str, expected: &str) -> StoreResult<()> {
+        self.write_line(input)?;
+        let line = self.read_line()?;
+        self.check_reply(input, &line, expected)
     }
 
     pub(super) fn command(&mut self, input: &str) -> StoreResult<String> {
@@ -436,6 +451,10 @@ impl Node {
 
     pub(super) fn expect(&mut self, input: &str, expected: &str) -> StoreResult<()> {
         let line = self.command(input)?;
+        self.check_reply(input, &line, expected)
+    }
+
+    fn check_reply(&self, input: &str, line: &str, expected: &str) -> StoreResult<()> {
         require(line == expected, || {
             format!(
                 "{}: {input:?} returned {line:?}, expected {expected:?}",
