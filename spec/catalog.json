@@ -26,9 +26,9 @@
         "MongoDB and Redis Streams implement the same append, recovery and pruning contracts. MongoDB holds snapshots.",
         "The MongoDB and Elasticsearch projection stores preserve newer document versions when writes are retried or reordered.",
         "The order example and template ReplayGuard consume the crate through Cargo.",
-        "The two-peer order example discovers an actor by order ID or activates it on a deterministic member after a miss. Concurrent activation on one peer shares an instance, and changing the membership lets a surviving peer recover a shipped order from the same MongoDB stream.",
-        "The Rust contract suite checks two-peer order lookup and recovery, rejection of bad seed and membership configuration, single durable append under split membership, and recovery after loss of the host or MongoDB connection.",
-        "Running the order example with no arguments ships one volatile order without configuration or external services. A named ship command defaults to durable storage and reports missing configuration before accepting the order.",
+        "The default order_cluster entry starts three independent Kameo peers with a common membership and MongoDB journal. Concurrent commands from all three discover or activate the same order actor and ship once. After its host exits, both survivors recover the shipped order at revision one.",
+        "The Rust contract suite covers cluster lookup, concurrent activation, invalid seeds and membership, single durable append under divergent membership, and recovery after loss of the host or MongoDB connection.",
+        "The default order entry starts three live application processes without external services and each ships a separate volatile order. A named ship or project request routes its original order ID to one instance, and reconcile runs once per request. A named ship defaults to durable storage and reports missing configuration before accepting the order.",
         "One command API supports volatile memory, bounded ordered write-behind with explicit flush, and durable-first writes. The selection guide compares acknowledgement, loss, query and scaling contracts.",
         "A bounded memory queue is the default for write-behind. Redis Streams and Kafka can independently queue pending events, resume before new commands, and confirm consumption after a durable journal write."
       ]

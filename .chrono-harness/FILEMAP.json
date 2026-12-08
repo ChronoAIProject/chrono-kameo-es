@@ -430,7 +430,31 @@
       ]
     },
     {
+      "path": "examples/order/instances.rs",
+      "owner": "kameo",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:kameo-tests"
+        }
+      ]
+    },
+    {
       "path": "examples/order_cluster.rs",
+      "owner": "kameo",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:kameo-tests"
+        }
+      ]
+    },
+    {
+      "path": "examples/order_cluster/demo.rs",
       "owner": "kameo",
       "surface": "product",
       "cost": "unmeasured",

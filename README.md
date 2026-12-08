@@ -6,48 +6,34 @@
 
 ## 第一次运行
 
-在本仓根目录使用 Rust 1.97 运行一笔内存订单。无需设置环境变量、启动数据库或启用 Cargo feature。
+在本仓根目录使用 Rust 1.97 运行以下命令。启动器会创建三个订单应用进程。三个进程全部就绪后，各自在内存中处理一笔订单。这个入口无需数据库。
 
 ```sh
 cargo run --locked --example order
 ```
 
-```text
-In-memory demo (state is discarded on exit)
-Accepted revision 1
-```
+通过输出中的三个 PID 识别实例，每个实例都会报告接受版本 1。进程退出后，各自的内存订单随之释放。要保留一笔具名订单，请设置带数据库名的 `MONGODB_URI`，再运行 `cargo run --locked --example order -- ship 42`。一组内的 `ship` 和 `project` 都按订单 ID 选一个实例处理；`reconcile` 由一个实例扫描整个数据库。每次运行都等待这次创建的三个进程结束。[写入路径和恢复条件](#写入索引与扩容选型表)
 
-退出后这笔订单随进程释放。业务代码可直接用 `Entity::<Order>::memory()` 和同一个 `execute` 接口。要让指定订单跨重启保留，请提供带数据库名的 `MONGODB_URI`，然后运行 `cargo run --locked --example order -- ship 42`。在默认持久化模式下，缺少连接配置会在接受订单前报错。[0.4.x 冻结范围与路线图](#04x-冻结范围与路线图)
+## 三节点订单集群
 
-## 双节点订单示例
-
-用两个终端连接同一个 MongoDB 数据库。选择一个空的示例数据库，两个节点使用相同的连接字符串。第一个终端运行以下命令。
+准备一个专用 MongoDB 演示数据库，运行以下命令。三个 Kameo 节点使用同一个数据库，分别监听本机回环地址上的动态端口。
 
 ```sh
 export MONGODB_URI=mongodb://127.0.0.1:27017/cluster_orders_demo
+cargo run --locked --example order_cluster
+```
+
+演练为每次运行生成新的订单 ID。三个节点用同一份成员名单并发发货，只有一个请求被接受，另外两个收到 `already shipped`。启动器接着停止该订单的宿主，并将剩余两名成员的名单同步。两个幸存节点再次发货时都能看到已发货状态，MongoDB 事件流保持 `revision=1`。运行器核对各次回复并回收子进程。
+
+如果需要手动演练，可以在三个终端分别运行下列命令。先启动 east，将它输出的完整监听地址（含 `/p2p/…`）替换到后两条命令中的 `EAST_LISTEN`，然后将 west 的地址替换到第三条命令中的 `WEST_LISTEN`。三个终端使用上面同一条 `MONGODB_URI`。
+
+```sh
 cargo run --locked --example order_cluster -- east /ip4/127.0.0.1/tcp/0
-```
-
-它会打印 `node=east peer=… listen=…`。复制 `listen=` 后面包括 `/p2p/…` 的完整地址，在第二个终端启动 `west`。这里的 `EAST_LISTEN` 是第一个进程打印的地址。
-
-```sh
-export MONGODB_URI=mongodb://127.0.0.1:27017/cluster_orders_demo
 cargo run --locked --example order_cluster -- west /ip4/127.0.0.1/tcp/0 EAST_LISTEN
+cargo run --locked --example order_cluster -- north /ip4/127.0.0.1/tcp/0 EAST_LISTEN WEST_LISTEN
 ```
 
-在两个示例终端都输入 `members east=EAST_PEER west=WEST_PEER`，把两个占位符替换成各自的 `peer=` 值。下面的命令在示例的标准输入中运行。
-
-| 在哪个终端输入 | 命令 | 预期结果 |
-| --- | --- | --- |
-| west | `owner 42` | 两节点名单下的分片选择是 `owner=east`。 |
-| west | `ship 42` | 查找未命中，远程激活 east 的 Actor。输出含 `route=activate host=east` 和 `accepted revision=1`。 |
-| west | `ship 42` | 找到同一个 east Actor，输出含 `route=lookup host=east` 和 `already shipped`。 |
-| east | `quit` | 原宿主退出。 |
-| west | `members west=WEST_PEER` | 移除已退出节点，输出 `members updated`。 |
-| west | `ship 42` | west 激活新 Actor，从 MongoDB 恢复订单并拒绝再次发货。输出含 `route=activate host=west` 和 `already shipped`。 |
-| west | `revision 42` | 输出 `revision=1`。 |
-
-两个终端也可以同时对一笔新订单执行 `ship`。名单一致时，首次激活都去同一个节点，宿主对同一 ID 复用 Actor。节点名单由示例操作者配置，故障演练通过停止旧进程和更新名单触发。示例使用 `Entity::open` 的持久化优先模式。写回队列仍按原有的单写者规则交接。[实现与行为边界](docs/storage-contracts.md#双节点订单示例)
+在每个终端输入相同的 `members east=EAST_PEER west=WEST_PEER north=NORTH_PEER`，三个占位符分别替换成对应节点打印的 Peer ID。在任一终端用 `owner 42` 查看宿主，用 `ship 42` 发货，再从另一个终端用 `revision 42` 读取事件版本。输入 `quit` 退出对应节点。停止宿主后，在**两个**幸存节点上都用 `members` 设置剩余名单，再执行 `ship 42` 检查恢复。集群的成员变更由演练程序或操作者负责。[成员、写入与故障边界](docs/storage-contracts.md#三节点订单示例)
 
 ## 写入、索引与扩容选型表
 
@@ -228,6 +214,13 @@ mongosh --quiet "$MONGODB_URI" --eval 'EJSON.stringify(db.orderSummary.find().so
 
 API 副本共享权威存储，负载均衡后可水平扩展。对每条流的读侧写入可分配到不同 worker，部署平台可以按 CPU 或队列积压扩缩容。单个热点流的写入吞吐仍受顺序约束，数据库、连接池和分片需要另外规划。库本身不会创建集群资源。
 
-以仓库固定的 Rust 工具链运行 `cargo fmt --check` 和 `cargo clippy --all-targets --all-features --locked -- -D warnings`。设置 `TEST_MONGODB_URI`、`TEST_REDIS_URL`、`TEST_ELASTICSEARCH_URL` 和 `TEST_KAFKA_BROKERS` 后，运行 `cargo test --all-features --locked -- --include-ignored`。真实服务的契约验收与模板安装检查分别执行。[CI 服务配置](.github/workflows/library.yml) · [仓库工具说明](.chrono-harness/USAGE.md)
+以仓库固定的 Rust 工具链运行 `cargo fmt --check` 和 `cargo clippy --all-targets --all-features --locked -- -D warnings`。设置 `TEST_MONGODB_URI`、`TEST_REDIS_URL`、`TEST_ELASTICSEARCH_URL` 和 `TEST_KAFKA_BROKERS` 后，运行以下命令。订单进程测试通过 `TEST_ORDER_EXE` 启动刚刚构建的示例。使用自定义 Cargo 目标目录时，将该路径改为实际构建位置。
+
+```sh
+cargo build --locked --all-features --example order
+TEST_ORDER_EXE="$PWD/target/debug/examples/order" cargo test --all-features --locked -- --include-ignored
+```
+
+[CI 服务配置](.github/workflows/library.yml) · [仓库工具说明](.chrono-harness/USAGE.md)
 
 验证 Redis 确认条件恢复时，使用两个独立的临时 Redis 实例，均开启 AOF，并用回环地址设置 `TEST_REDIS_URL` 和 `TEST_REDIS_REPLICA_URL`。主实例起初没有副本。设置 `TEST_MONGODB_URI` 后单独运行 `cargo test --locked redis_unconfirmed_tail_cannot_advance_snapshot -- --ignored --nocapture`。测试先验证事件追加确认不足，再通过 `REPLICAOF` 接入副本并验证恢复。随后断开复制，验证实时写者的 XDEL 可见但未确认时，打开仍有积压的队列会失败，独立清理会保留日志头。测试还模拟旧版连续中断后主实例显示队列为空，验证新写者仍无法打开，随后提升副本并核对全部重投载荷、新命令和空闲清理。
