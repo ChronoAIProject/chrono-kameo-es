@@ -1423,7 +1423,9 @@ async fn mongo_payloads_roll_by_bytes_and_reject_oversize_before_writing() {
     assert_eq!(events.head().await.unwrap(), 0);
     let at_limit = &oversized[..max - 1];
     let at_limit = format!("{at_limit}a");
+    let before = writes.load(Relaxed);
     assert!(events.append(0, &at_limit).await.unwrap());
+    assert_eq!(writes.load(Relaxed) - before, 1);
     assert!(events.append(1, &at_limit).await.unwrap());
     let before = writes.load(Relaxed);
     assert!(events
@@ -1481,6 +1483,46 @@ async fn mongo_payloads_roll_by_bytes_and_reject_oversize_before_writing() {
         "spare"
     );
     db.drop().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_MONGODB_URI"]
+async fn mongo_first_append_races_and_resumes_an_empty_head() -> StoreResult<()> {
+    let client = mongodb::Client::with_uri_str(std::env::var("TEST_MONGODB_URI")?).await?;
+    let db = client.database(&format!("test_mongo_first_{}", ObjectId::new()));
+    let logs = db.collection::<mongodb::bson::Document>("eventStreams");
+    // A prior writer could exit between initializing its head and appending event one.
+    logs.insert_one(doc! {
+        "_id": {"stream": "interrupted", "bucket": -1_i64},
+        "revision": 0_i64, "pageAfter": 0_i64, "sealed": false,
+        "events": [], "prunedThrough": 0_i64
+    })
+    .await?;
+
+    for stream in ["fresh", "interrupted"] {
+        let journal = Journal::mongo(&db, stream)?;
+        let events = &journal.0.events;
+        assert_eq!(journal.restore::<Counter>().await?.0.revision, 0);
+        let (one, two) = tokio::join!(events.append(0, "1"), events.append(0, "2"));
+        let (one, two) = (one?, two?);
+        assert_ne!(one, two, "{stream} must accept exactly one writer");
+        for payload in ["1", "2"] {
+            assert!(!events.append(0, payload).await?);
+        }
+        let winner = if one { 1 } else { 2 };
+        assert_eq!(events.head().await?, 1);
+        assert_eq!(
+            events.read(0, 2).await?,
+            [Record {
+                revision: 1,
+                payload: winner.to_string()
+            }]
+        );
+        let (restored, _) = journal.restore::<Counter>().await?;
+        assert_eq!((restored.revision, restored.state.0), (1, winner));
+    }
+    db.drop().await?;
+    Ok(())
 }
 
 #[tokio::test]

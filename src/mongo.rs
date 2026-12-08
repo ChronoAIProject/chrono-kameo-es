@@ -268,12 +268,18 @@ impl EventStore for MongoEventStore {
         let mut head = self.head_id();
         head.insert("revision", expected);
         if expected == 0 {
-            let mut initial = active_page(0, 0, Vec::new());
+            let mut initial = active_page(revision, 0, vec![entry.clone()]);
             initial.insert("prunedThrough", 0_i64);
-            self.logs
+            let result = self
+                .logs
                 .update_one(self.head_id(), doc! {"$setOnInsert": initial})
                 .upsert(true)
                 .await?;
+            if result.upserted_id.is_some() {
+                return Ok(true);
+            }
+            // A prior writer may have left an empty revision-zero head.
+            // The normal CAS below can fill it, even if this writer lost the upsert.
         }
 
         // BSON adds the event document, a one-byte type and the NUL-terminated array key.

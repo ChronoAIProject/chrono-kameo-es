@@ -1,4 +1,8 @@
 //! Run the three-peer activation and recovery demo against a shared MongoDB journal.
+#[path = "order_cluster/bench_worker.rs"]
+mod bench_worker;
+#[path = "order_cluster/benchmark.rs"]
+mod benchmark;
 #[path = "order_cluster/demo.rs"]
 mod demo;
 #[path = "order_cluster/leaderboard.rs"]
@@ -285,13 +289,20 @@ async fn submit_score(
         player: player.into(),
         points: points.parse()?,
     };
-    let host = selected_host(&leaderboard::stream_name(season, result), members).await?;
-    let outcome = host.ask(&score).await.map_err(|error| match error {
+    println!("score={}", route_score(&score, members).await?);
+    Ok(())
+}
+
+async fn route_score(score: &Score, members: &Members) -> StoreResult<String> {
+    let host = selected_host(
+        &leaderboard::stream_name(&score.season, &score.result),
+        members,
+    )
+    .await?;
+    Ok(host.ask(score).await.map_err(|error| match error {
         RemoteSendError::HandlerError(reason) => reason,
         error => error.to_string(),
-    })?;
-    println!("score={outcome}");
-    Ok(())
+    })?)
 }
 
 async fn show_top(database: &Database, season: &str, limit: &str) -> StoreResult<()> {
@@ -333,6 +344,7 @@ async fn run(name: &str, peer: PeerId, database: Database) -> StoreResult<()> {
                 println!("committed views={count}");
                 Ok(())
             }.await,
+            ["bench-phase", args @ ..] => bench_worker::run(&database, &members, args).await,
             ["score", season, result, player, points] => {
                 submit_score(season, result, player, points, &members).await
             }
@@ -365,6 +377,10 @@ async fn main() -> StoreResult<()> {
     let uri = std::env::var("MONGODB_URI").map_err(|error| format!("MONGODB_URI: {error}"))?;
     if args.is_empty() {
         demo::run(&uri)
+    } else if args.first().is_some_and(|arg| arg == "bench")
+        && !args.get(1).is_some_and(|arg| arg.starts_with('/'))
+    {
+        benchmark::run(&uri, &args[1..])
     } else if args == ["tournament"] {
         demo::run_tournament(&uri)
     } else if args == ["leaderboard"] {

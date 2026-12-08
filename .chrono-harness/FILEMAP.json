@@ -411,6 +411,13 @@
       }
     },
     {
+      "path": "docs/cluster-benchmarks.md",
+      "owner": "host",
+      "surface": "documentation",
+      "cost": "unmeasured",
+      "edges": []
+    },
+    {
       "path": "docs/storage-contracts.md",
       "owner": "host",
       "surface": "documentation",
@@ -455,6 +462,30 @@
     },
     {
       "path": "examples/order_cluster/demo.rs",
+      "owner": "kameo",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:kameo-tests"
+        }
+      ]
+    },
+    {
+      "path": "examples/order_cluster/bench_worker.rs",
+      "owner": "kameo",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:kameo-tests"
+        }
+      ]
+    },
+    {
+      "path": "examples/order_cluster/benchmark.rs",
       "owner": "kameo",
       "surface": "product",
       "cost": "unmeasured",
