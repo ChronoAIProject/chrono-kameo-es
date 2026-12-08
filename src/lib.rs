@@ -5,7 +5,7 @@ use std::{error::Error, sync::Arc};
 
 mod entity;
 mod write_behind;
-pub use entity::{CommandError, Entity, IDLE};
+pub use entity::{CheckpointPolicy, CommandError, Entity, IDLE};
 mod journal;
 mod providers;
 pub use journal::{Aggregate, Journal, ReplayError, Versioned};
@@ -18,6 +18,7 @@ mod mongo;
 mod recovery_policy;
 mod redis;
 pub use mongo::{mongo_event_max_payload_bytes, MongoEventTooLarge};
+pub use redis::RedisStreamFull;
 #[cfg(test)]
 mod tests;
 
@@ -73,6 +74,23 @@ pub trait EventStore: Send + Sync {
     /// snapshot and, for FIFO streams, by confirmed queue consumption.
     /// Preserve the logical head revision.
     async fn prune(&self, through: i64) -> StoreResult<bool>;
+
+    /// Remove at most `limit` retained events covered by the caller's safe
+    /// revision. A true result schedules another bounded pass.
+    async fn prune_batch(&self, through: i64, limit: std::num::NonZeroUsize) -> StoreResult<bool> {
+        if limit.get() >= PAGE {
+            return self.prune(through).await;
+        }
+        let eligible = self.read(0, through).await?;
+        let Some(first) = eligible.first() else {
+            return Ok(false);
+        };
+        // Revisions are strictly increasing, even when another owner prunes
+        // part of this prefix between the read and the delete.
+        let end = first.revision.saturating_add(limit.get() as i64 - 1);
+        let more = self.prune(end.min(through)).await?;
+        Ok(more || end < through)
+    }
 }
 
 #[async_trait]

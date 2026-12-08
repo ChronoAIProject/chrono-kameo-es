@@ -601,6 +601,142 @@ async fn both_event_stores_recover_prune_and_keep_expected_versions() {
 }
 
 #[tokio::test]
+#[ignore = "requires TEST_MONGODB_URI and TEST_REDIS_URL"]
+async fn redis_event_limit_survives_concurrent_writers_checkpoint_failure_and_reopen(
+) -> StoreResult<()> {
+    use ::redis::AsyncCommands;
+    use std::num::NonZeroUsize;
+
+    let mongo = mongodb::Client::with_uri_str(std::env::var("TEST_MONGODB_URI")?).await?;
+    let db = mongo.database(&format!("test_redis_limit_{}", ObjectId::new()));
+    let url = std::env::var("TEST_REDIS_URL")?;
+    let mut observer = ::redis::Client::open(url.as_str())?
+        .get_multiplexed_async_connection()
+        .await?;
+    let settings = std::collections::HashMap::from([
+        ("EVENT_STORE_PROVIDER".into(), "redis".into()),
+        ("REDIS_URL".into(), url),
+        ("REDIS_EVENT_MAX_ENTRIES".into(), "3".into()),
+    ]);
+    let open = || providers(&db, "counter", &settings).map(Journal);
+    let key = format!("chrono:events:v1:{}:counter", db.name());
+    let journal = open()?;
+    let mut current = journal.restore::<Counter>().await?.0;
+    assert!(journal.commit(&mut current, 1).await?);
+    assert!(journal.commit(&mut current, 1).await?);
+
+    // Two separate connections contend for the last slot with the same expectation.
+    let other = open()?;
+    let (left, right) = tokio::join!(
+        journal.0.events.append(2, "1"),
+        other.0.events.append(2, "1")
+    );
+    assert_ne!(left?, right?);
+    let events = &journal.0.events;
+    assert!(!events.append(2, "9").await?);
+    let err = events.append(3, "9").await.unwrap_err();
+    assert!(err.is::<RedisStreamFull>(), "{err}");
+    assert_eq!(events.head().await?, 3);
+    assert_eq!(observer.xlen::<_, usize>(&key).await?, 3);
+
+    db.run_command(doc! {"collMod": "stateSnapshots", "validator": {"revision": {"$lte": 0}}})
+        .await?;
+    assert!(journal.checkpoint::<Counter>(true).await.is_err());
+    assert!(journal.0.states.load().await?.is_none());
+    assert_eq!(observer.xlen::<_, usize>(&key).await?, 3);
+    let (restored, snapshot) = open()?.restore::<Counter>().await?;
+    assert_eq!((restored.revision, restored.state.0, snapshot), (3, 3, 0));
+
+    db.run_command(doc! {"collMod": "stateSnapshots", "validator": {}})
+        .await?;
+    journal.checkpoint::<Counter>(false).await?;
+    assert!(events.prune_batch(2, NonZeroUsize::MIN).await?);
+    assert_eq!(observer.xlen::<_, usize>(&key).await?, 2);
+    assert!(!events.prune_batch(2, NonZeroUsize::MIN).await?);
+    assert_eq!(observer.xlen::<_, usize>(&key).await?, 1);
+    assert_eq!(events.read(0, 3).await?[0].revision, 3);
+
+    let reopened = open()?;
+    let (mut restored, snapshot) = reopened.restore::<Counter>().await?;
+    assert_eq!((restored.revision, restored.state.0, snapshot), (3, 3, 3));
+    assert!(reopened.commit(&mut restored, 4).await?);
+    let (replayed, snapshot) = open()?.restore::<Counter>().await?;
+    assert_eq!((replayed.revision, replayed.state.0, snapshot), (4, 7, 3));
+    assert_eq!(observer.xlen::<_, usize>(&key).await?, 2);
+    observer.del::<_, usize>(&key).await?;
+    db.drop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_MONGODB_URI and TEST_REDIS_URL"]
+async fn redis_hot_entity_checkpoints_before_idle_and_reopens_with_bounded_history(
+) -> StoreResult<()> {
+    use ::redis::AsyncCommands;
+    use mongodb::{
+        event::{command::CommandEvent, EventHandler},
+        options::ClientOptions,
+    };
+    use std::{num::NonZeroUsize, time::Duration};
+
+    // This client writes to MongoDB only to persist a checkpoint. Observe the
+    // server's successful update before sending any command that could hit the cap.
+    let (updates, mut saved) = tokio::sync::mpsc::unbounded_channel();
+    let mut options = ClientOptions::parse(std::env::var("TEST_MONGODB_URI")?).await?;
+    options.command_event_handler = Some(EventHandler::callback(move |event| {
+        if matches!(event, CommandEvent::Succeeded(reply) if reply.command_name == "update") {
+            let _ = updates.send(());
+        }
+    }));
+    let mongo = mongodb::Client::with_options(options)?;
+    let db = mongo.database(&format!("test_hot_{}", ObjectId::new()));
+    let url = std::env::var("TEST_REDIS_URL")?;
+    let mut observer = ::redis::Client::open(url.as_str())?
+        .get_multiplexed_async_connection()
+        .await?;
+    let settings = std::collections::HashMap::from([
+        ("EVENT_STORE_PROVIDER".into(), "redis".into()),
+        ("REDIS_URL".into(), url),
+        ("REDIS_EVENT_MAX_ENTRIES".into(), "4".into()),
+    ]);
+    let open = || providers(&db, "hot", &settings).map(Journal);
+    let policy = CheckpointPolicy::new(
+        true,
+        Duration::from_secs(3600),
+        NonZeroUsize::new(3),
+        NonZeroUsize::MIN,
+    )?;
+    let mut entity = Entity::<Counter>::open_with_policy(open()?, policy);
+    let key = format!("chrono:events:v1:{}:hot", db.name());
+    for revision in 1..=3 {
+        assert_eq!(entity.execute(|_| Ok::<_, ()>(1)).await?, revision);
+    }
+    tokio::time::timeout(Duration::from_secs(10), saved.recv())
+        .await?
+        .ok_or("snapshot observer closed")?;
+    assert_eq!(open()?.0.states.load().await?, Some(counter_snapshot(3)));
+
+    for revision in 4..=9 {
+        let mut result = entity.execute(|_| Ok::<_, ()>(1)).await;
+        if matches!(&result, Err(CommandError::Unavailable(error)) if error.is::<RedisStreamFull>())
+        {
+            // A capacity rejection can precede proactive cleanup. The entity
+            // has checkpointed a batch and the refused command is safe to retry.
+            result = entity.execute(|_| Ok::<_, ()>(1)).await;
+        }
+        assert_eq!(result?, revision);
+        assert!(observer.xlen::<_, usize>(&key).await? <= 4);
+    }
+    drop(entity);
+    let (recovered, snapshot) = open()?.restore::<Counter>().await?;
+    assert_eq!((recovered.revision, recovered.state.0), (9, 9));
+    assert!(snapshot >= 3);
+    observer.del::<_, usize>(&key).await?;
+    db.drop().await?;
+    Ok(())
+}
+
+#[tokio::test]
 #[ignore = "requires MongoDB and AOF Redis with no replicas at startup"]
 async fn redis_unconfirmed_tail_cannot_advance_snapshot() -> StoreResult<()> {
     use crate::queue::{RedisQueue, WriteQueue};

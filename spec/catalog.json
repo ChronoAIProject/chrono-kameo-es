@@ -24,6 +24,8 @@
       "behavior": "Applications choose direct MongoDB CRUD or an explicit Kameo command handler. Actors use versioned events, optional snapshot cleanup and independent read models.",
       "acceptance": [
         "MongoDB and Redis Streams implement the same append, recovery and pruning contracts. MongoDB holds snapshots.",
+        "A stream owner can choose its idle interval, event-count checkpoint threshold and maximum prune batch. A busy durable or write-behind stream checkpoints confirmed events without waiting for idle. Pruning requires a durable snapshot and preserves events still needed to verify queue redelivery.",
+        "Redis writers configured with the same optional per-stream entry limit atomically reject an append at capacity, preserve expected-version conflicts and resume after safe pruning. Reopening a stream can recover its snapshot and tail after pruning.",
         "The MongoDB and Elasticsearch projection stores preserve newer document versions when writes are retried or reordered.",
         "The order example and template ReplayGuard consume the crate through Cargo.",
         "The default order_cluster entry starts three independent Kameo peers with a common membership and MongoDB journal. Concurrent commands from all three discover or activate the same order actor and ship once. After its host exits, both survivors recover the shipped order at revision one.",

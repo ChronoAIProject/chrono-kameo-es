@@ -32,6 +32,52 @@ impl<E: std::fmt::Debug> std::error::Error for CommandError<E> {
 use crate::write_behind::{Local, Writer};
 use std::num::NonZeroUsize;
 
+/// Checkpoint schedule and retention for one entity's stream.
+#[derive(Clone, Copy, Debug)]
+pub struct CheckpointPolicy {
+    pub(crate) prune: bool,
+    idle: Duration,
+    every_events: Option<NonZeroUsize>,
+    pub(crate) prune_batch: NonZeroUsize,
+}
+
+impl CheckpointPolicy {
+    /// Checkpoint after an idle interval or this many events beyond a saved snapshot.
+    /// Each prune removes at most `prune_batch` covered and acknowledged events.
+    pub fn new(
+        prune: bool,
+        idle: Duration,
+        every_events: Option<NonZeroUsize>,
+        prune_batch: NonZeroUsize,
+    ) -> StoreResult<Self> {
+        if idle.is_zero() {
+            return Err("checkpoint idle interval must be positive".into());
+        }
+        Ok(Self {
+            prune,
+            idle,
+            every_events,
+            prune_batch,
+        })
+    }
+
+    fn due(self, revision: i64, snapshot: i64) -> bool {
+        self.every_events
+            .is_some_and(|count| revision.saturating_sub(snapshot) as i128 >= count.get() as i128)
+    }
+}
+
+impl From<bool> for CheckpointPolicy {
+    fn from(prune: bool) -> Self {
+        Self {
+            prune,
+            idle: IDLE,
+            every_events: None,
+            prune_batch: NonZeroUsize::new(crate::PAGE).unwrap(),
+        }
+    }
+}
+
 /// One locally serialized state machine. Choose the acknowledgement policy at construction.
 pub struct Entity<A>(Mode<A>);
 
@@ -54,10 +100,18 @@ where
         capacity: NonZeroUsize,
         prune: bool,
     ) -> StoreResult<Self> {
-        Self::write_behind_with_queue(
+        Self::write_behind_with_policy(journal, capacity, prune.into()).await
+    }
+
+    pub async fn write_behind_with_policy(
+        journal: Journal,
+        capacity: NonZeroUsize,
+        policy: CheckpointPolicy,
+    ) -> StoreResult<Self> {
+        Self::write_behind_with_queue_and_policy(
             journal,
             capacity,
-            prune,
+            policy,
             std::sync::Arc::new(crate::queue::MemoryQueue::for_writer(capacity)),
         )
         .await
@@ -69,13 +123,26 @@ where
         prune: bool,
         queue: std::sync::Arc<dyn crate::queue::WriteQueue>,
     ) -> StoreResult<Self> {
-        let (current, writer) = Writer::open::<A>(journal, capacity, prune, queue).await?;
+        Self::write_behind_with_queue_and_policy(journal, capacity, prune.into(), queue).await
+    }
+
+    pub async fn write_behind_with_queue_and_policy(
+        journal: Journal,
+        capacity: NonZeroUsize,
+        policy: CheckpointPolicy,
+        queue: std::sync::Arc<dyn crate::queue::WriteQueue>,
+    ) -> StoreResult<Self> {
+        let (current, writer) = Writer::open::<A>(journal, capacity, policy, queue).await?;
         Ok(Self(Mode::WriteBehind(Local::new(current), writer)))
     }
 
     /// Stage the fold and persist before publishing state. Safe for multiple stream owners.
     pub fn open(journal: Journal, prune: bool) -> Self {
-        Self(Mode::Durable(Durable::open(journal, prune)))
+        Self::open_with_policy(journal, prune.into())
+    }
+
+    pub fn open_with_policy(journal: Journal, policy: CheckpointPolicy) -> Self {
+        Self(Mode::Durable(Durable::open(journal, policy)))
     }
 
     /// Durable mode checks a cached rejection against the stream head and can
@@ -103,7 +170,8 @@ where
 struct Durable<A> {
     journal: Journal,
     current: Option<Versioned<A>>,
-    activity: watch::Sender<Option<i64>>,
+    activity: watch::Sender<CheckpointProgress>,
+    policy: CheckpointPolicy,
 }
 
 impl<A> Durable<A>
@@ -112,13 +180,14 @@ where
     A::Event: Send,
 {
     /// Opens one stream in the current Tokio runtime. Dropping it releases its idle worker.
-    pub fn open(journal: Journal, prune: bool) -> Self {
-        let (activity, receiver) = watch::channel(None);
-        tokio::spawn(checkpoint_when_idle::<A>(journal.clone(), prune, receiver));
+    pub fn open(journal: Journal, policy: CheckpointPolicy) -> Self {
+        let activity =
+            start_checkpoints::<A>(journal.clone(), policy, CheckpointProgress::default());
         Self {
             journal,
             current: None,
             activity,
+            policy,
         }
     }
 
@@ -134,14 +203,22 @@ where
         let mut cached = self.current.take();
         for _ in 0..8 {
             if cached.is_none() {
-                cached = Some(self.journal.restore().await.map_err(Unavailable)?.0);
+                let (current, snapshot) = self.journal.restore().await.map_err(Unavailable)?;
+                self.activity.send_modify(|progress| {
+                    progress.snapshot = snapshot;
+                    progress.revision = current.revision;
+                });
+                cached = Some(current);
             }
             let current = cached.as_mut().expect("restored above");
             let rejection = match decide(&current.state) {
                 Ok(event) => match self.journal.try_commit(current, event).await {
                     Ok(true) => {
                         let revision = current.revision;
-                        self.activity.send_replace(Some(revision));
+                        self.activity.send_modify(|progress| {
+                            progress.revision = revision;
+                            progress.confirmed = Some(revision);
+                        });
                         self.current = cached;
                         return Ok(revision);
                     }
@@ -150,13 +227,33 @@ where
                         self.current = cached;
                         return Err(Unavailable(err));
                     }
-                    Err(CommitError::Append(err)) => return Err(Unavailable(err)),
+                    Err(CommitError::Append(err)) => {
+                        if self.policy.prune && err.is::<crate::RedisStreamFull>() {
+                            // Preserve a foreign head for FIFO redelivery. Older
+                            // revisions are safe under the standalone checkpoint rule.
+                            let through = self
+                                .activity
+                                .borrow()
+                                .confirmed
+                                .unwrap_or(0)
+                                .max(current.revision.saturating_sub(1));
+                            self.journal
+                                .checkpoint_through::<A>(self.policy, Some(through))
+                                .await
+                                .map_err(Unavailable)?;
+                        }
+                        return Err(Unavailable(err));
+                    }
                 },
                 Err(reason) => Some(reason),
             };
             let previous = current.revision;
             match self.journal.replay(current).await.map_err(Unavailable)? {
                 Replay::Complete => {
+                    if current.revision > previous {
+                        self.activity
+                            .send_modify(|progress| progress.revision = current.revision);
+                    }
                     if let Some(reason) = rejection.filter(|_| current.revision == previous) {
                         self.current = cached;
                         return Err(Rejected(reason));
@@ -172,34 +269,63 @@ where
     }
 }
 
-async fn checkpoint_when_idle<A: Aggregate + Send + Sync>(
+#[derive(Clone, Copy, Default)]
+pub(crate) struct CheckpointProgress {
+    pub(crate) revision: i64,
+    pub(crate) snapshot: i64,
+    pub(crate) confirmed: Option<i64>,
+}
+
+pub(crate) fn start_checkpoints<A: Aggregate + Send + Sync + 'static>(
     journal: Journal,
-    prune: bool,
-    mut activity: watch::Receiver<Option<i64>>,
+    policy: CheckpointPolicy,
+    initial: CheckpointProgress,
+) -> watch::Sender<CheckpointProgress> {
+    let (activity, receiver) = watch::channel(initial);
+    tokio::spawn(maintain::<A>(journal, policy, receiver));
+    activity
+}
+
+async fn maintain<A: Aggregate + Send + Sync>(
+    journal: Journal,
+    policy: CheckpointPolicy,
+    mut activity: watch::Receiver<CheckpointProgress>,
 ) {
-    let mut delay = IDLE;
-    loop {
-        let confirmed = *activity.borrow();
-        match tokio::time::timeout(delay, activity.changed()).await {
-            Ok(Ok(())) => {
-                delay = IDLE;
-                continue;
+    let mut snapshot = 0;
+    let mut drain = false;
+    while activity.has_changed().is_ok() {
+        let progress = *activity.borrow_and_update();
+        snapshot = snapshot.max(progress.snapshot);
+        if !(drain || policy.due(progress.revision, snapshot)) {
+            match tokio::time::timeout(policy.idle, activity.changed()).await {
+                Ok(Ok(())) => continue,
+                Ok(Err(_)) => return,
+                Err(_) => {}
             }
-            Ok(Err(_)) => return,
-            Err(_) => {}
         }
-        delay = IDLE;
-        let more = journal.checkpoint_through::<A>(prune, confirmed).await;
-        match more {
-            Ok(true) => {}
-            Ok(false) => {
-                if activity.changed().await.is_err() {
+        match journal
+            .checkpoint_through::<A>(policy, progress.confirmed)
+            .await
+        {
+            Ok((saved, more)) => {
+                snapshot = saved;
+                // Count-triggered cleanup can drain covered history even on a busy stream.
+                drain = more && policy.every_events.is_some();
+                if !more && activity.changed().await.is_err() {
                     return;
                 }
             }
-            Err(_) => {
-                eprintln!("Event stream checkpoint unavailable, retrying after idle");
-                delay = Duration::from_secs(30);
+            Err(error) => {
+                eprintln!("Event stream checkpoint failed: {error}");
+                // Do not repeat a failing store operation for each hot command.
+                // Retain updates while backing off, and retry even if no command arrives.
+                if tokio::time::timeout(Duration::from_secs(30), activity.wait_for(|_| false))
+                    .await
+                    .is_ok()
+                {
+                    return;
+                }
+                drain = true;
             }
         }
     }
