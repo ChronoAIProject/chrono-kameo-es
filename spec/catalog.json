@@ -46,6 +46,19 @@
       "evidence": [
         "https://github.com/ChronoAIProject/chrono-kameo-es/issues/42"
       ]
+    },
+    {
+      "id": "chrono-kameo-es/cluster-tournament",
+      "title": "Choose storage by running a three-node tournament",
+      "behavior": "The same three peers configure a public season board, follow it from local viewer sessions, submit durable scores, query rankings and count page views asynchronously.",
+      "acceptance": [
+        "Only the current settings revision can change the number of public places. A session must follow a season locally before viewing the board.",
+        "The public board uses the current settings and ranked score projection. A successful queue admission reports queued, and flush makes the writer’s page-view count observable from another peer.",
+        "After a scoring host is stopped, both survivors can score and render the updated public board. A surviving reader can recover the stopped writer’s flushed view count."
+      ],
+      "evidence": [
+        "https://github.com/ChronoAIProject/chrono-kameo-es/issues/47"
+      ]
     }
   ],
   "deliveries": []

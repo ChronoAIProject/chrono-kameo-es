@@ -514,6 +514,18 @@
       ]
     },
     {
+      "path": "examples/order_cluster/tournament.rs",
+      "owner": "kameo",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:kameo-tests"
+        }
+      ]
+    },
+    {
       "path": "examples/support/order.rs",
       "owner": "kameo",
       "surface": "product",

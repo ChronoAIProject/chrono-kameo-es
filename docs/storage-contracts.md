@@ -5,7 +5,7 @@
 | Event sourcing | `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `src/lib.rs`, `src/journal.rs`, `src/entity.rs`, `src/write_behind.rs`, `src/providers.rs`, `src/mongo.rs`, `src/redis.rs` | Applications submit commands for a named stream. Durable commands stage the fold and publish state after the append is confirmed. The journal restores, snapshots and optionally trims covered events. |
 | Write-behind queues | `src/queue/mod.rs`, `src/queue/redis.rs`, `src/queue/kafka.rs`, `src/queue/tests.rs` | Entity admission and restart use the chosen FIFO. Journal confirmation precedes consumption acknowledgement. Contract tests exercise the memory, Redis Streams and Kafka implementations. |
 | Read models | `src/projection.rs` | Workers map a recovered aggregate to a query document. MongoDB and Elasticsearch compare the stream revision before replacing it. |
-| Adoption | `README.md`, `examples/order.rs`, `examples/order/instances.rs`, `examples/order_cluster.rs`, `examples/order_cluster/demo.rs`, `examples/order_cluster/leaderboard.rs`, `examples/order_cluster/network.rs`, `examples/support/order.rs`, `spec/catalog.json` | Developers select CRUD or event sourcing, run a Kameo command, and rebuild the order query index from MongoDB stream bindings and the corresponding event stores. |
+| Adoption | `README.md`, `examples/order.rs`, `examples/order/instances.rs`, `examples/order_cluster.rs`, `examples/order_cluster/demo.rs`, `examples/order_cluster/leaderboard.rs`, `examples/order_cluster/tournament.rs`, `examples/order_cluster/network.rs`, `examples/support/order.rs`, `spec/catalog.json` | Developers select CRUD or event sourcing, run a Kameo command, and rebuild the order query index from MongoDB stream bindings and the corresponding event stores. |
 | Validation | `src/tests.rs`, `src/modes_tests.rs`, `examples/order_cluster/regressions.rs`, `examples/order_cluster/regressions/mongo_link.rs`, `.github/workflows/library.yml` | The Rust contract suite uses real MongoDB, AOF Redis, Kafka and Elasticsearch services. Run the commands in the README. CI startup and storage costs have not been measured. |
 
 ## 三进程订单命令
@@ -31,6 +31,14 @@
 **查询。** 每条已投影的比赛结果对应一份贡献文档，键是完整流名。节点在共享集合中限定一个赛季，按玩家汇总积分，再按总分降序、玩家 ID 的二进制顺序升序排序，返回前 1 到 100 名。读者可以多次查询同一个固定赛季获得稳定的同分顺序。MongoDB 利用默认的 `_id` 索引限定赛季范围，然后在服务端分组排序。每次查询的工作量随该赛季已投影的场次数和玩家数增长。应用节点的内存不保存权威总榜。
 
 **中断与恢复。** 计分命令依次确认事件和投影，回复丢失时可携原结果 ID 重试。两步之间发生故障时，已确认事件仍可回放，榜单暂时少算该场。`rebuild SEASON` 从该赛季已登记的事件流恢复贡献，可以反复执行，也不会清除其他赛季。重建期间读者可看到部分补回的结果；恢复后再查询即可核对总分。成员变更由演练或操作者负责。MongoDB 存储的可用性是三个节点共同的前提。
+
+## 赛事公开榜
+
+`set-board SEASON EXPECTED_REVISION PLACES` 直接写 `tournamentBoards`。以版本 0 创建，后续改动需要匹配当前版本。遇到版本冲突或写入回执不明时，先用 `settings SEASON` 核对实际值。一个终端用 `follow SEASON` 选择本次观看的赛季，进程退出后重新选择。不同节点的终端互不影响。
+
+`board` 从主库读取已确认的赛季设置，再查询同赛季的积分投影。响应携带本次使用的设置版本。两次读取之间发生新的设置变更或正式计分时，这个响应展示各自读取时可见的数据。实时赛果按结果 ID 重试，投影可通过 `rebuild SEASON` 补回。MongoDB 承担共享存储，三节点演练覆盖应用宿主故障。
+
+每个运行中的节点给自己生成唯一 Peer ID，并独占 `board-views/<peer>` 写回流。统计口径是这个进程通过 `board` 处理的公开榜浏览次数，跨越它关注的各个赛季。`top` 是单独的计分查询。队列最多等待 32 个事件，另有一条可能正在写入。入队失败时，已取出的排名仍可返回，响应显示 `view=unavailable`。入队后进程被强制终止，尚未写到事件库的浏览可能丢失。执行 `flush-views` 可等待本进程此前的写入；正常退出也会执行 flush。幸存节点可用原 Peer ID 读取已确认的次数。这种可重计、可少计的浏览统计适用于运营观察。付费、库存或正式比赛结果需要各自的幂等业务标识和持久确认。
 
 ## 持久化提交的成本
 

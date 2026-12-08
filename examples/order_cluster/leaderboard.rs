@@ -1,20 +1,16 @@
 //! Immutable result streams and a rebuildable, one-document-per-result read model.
-use super::valid_name;
+use super::{collection, valid_name};
 use chrono_kameo_es::{
     projection::{MongoProjection, ProjectionStore},
     Aggregate, CommandError, Entity, Journal, StoreResult,
 };
 use mongodb::{
     bson::{doc, Document},
-    options::{
-        Acknowledgment, Collation, CollectionOptions, ReadConcern, ReadPreference,
-        SelectionCriteria, WriteConcern,
-    },
-    Collection, Database,
+    options::Collation,
+    Database,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::time::Duration;
 
 const CONTRIBUTIONS: &str = "leaderboardContributions";
 
@@ -29,21 +25,6 @@ fn season_filter(season: &str) -> StoreResult<Document> {
     // '0' immediately follows '/' in simple collation. The default _id index
     // serves both scans, and season "s" never includes results from "s2".
     Ok(doc! {"_id": {"$gte": stream_name(season, ""), "$lt": format!("leaderboard/{season}0")}})
-}
-
-fn collection(db: &Database, name: &str) -> Collection<Document> {
-    let options = CollectionOptions::builder()
-        .write_concern(
-            WriteConcern::builder()
-                .w(Acknowledgment::Majority)
-                .journal(true)
-                .w_timeout(Duration::from_secs(4))
-                .build(),
-        )
-        .read_concern(ReadConcern::majority())
-        .selection_criteria(SelectionCriteria::ReadPreference(ReadPreference::Primary))
-        .build();
-    db.collection_with_options(name, options)
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -132,14 +113,19 @@ pub(super) async fn score(
     Ok(status)
 }
 
+pub(super) fn check_limit(limit: u32) -> StoreResult<()> {
+    if !(1..=100).contains(&limit) {
+        return Err("limit must be between 1 and 100".into());
+    }
+    Ok(())
+}
+
 pub(super) async fn top(
     db: &Database,
     season: &str,
     limit: u32,
 ) -> StoreResult<Vec<(String, i64)>> {
-    if !(1..=100).contains(&limit) {
-        return Err("limit must be between 1 and 100".into());
-    }
+    check_limit(limit)?;
     let pipeline = [
         doc! {"$match": season_filter(season)?},
         doc! {"$group": {"_id": "$player", "total": {"$sum": {"$toLong": "$points"}}}},

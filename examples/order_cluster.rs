@@ -7,6 +7,8 @@ mod leaderboard;
 mod model;
 #[path = "order_cluster/network.rs"]
 mod network;
+#[path = "order_cluster/tournament.rs"]
+mod tournament;
 
 use chrono_kameo_es::{CommandError, Entity, Journal, StoreResult};
 use futures::TryStreamExt;
@@ -16,13 +18,21 @@ use kameo::{
 };
 use libp2p::PeerId;
 use model::Order;
-use mongodb::{Client, Database};
+use mongodb::{
+    bson::Document,
+    options::{
+        Acknowledgment, CollectionOptions, ReadConcern, ReadPreference, SelectionCriteria,
+        WriteConcern,
+    },
+    Client, Collection, Database,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap},
     convert::Infallible,
     io::{self, BufRead, Write},
+    time::Duration,
 };
 
 #[derive(Actor, RemoteActor)]
@@ -130,6 +140,21 @@ impl Message<Score> for OrderHost {
         .map(str::to_owned)
         .map_err(|error| error.to_string())
     }
+}
+
+fn collection(db: &Database, name: &str) -> Collection<Document> {
+    let options = CollectionOptions::builder()
+        .write_concern(
+            WriteConcern::builder()
+                .w(Acknowledgment::Majority)
+                .journal(true)
+                .w_timeout(Duration::from_secs(4))
+                .build(),
+        )
+        .read_concern(ReadConcern::majority())
+        .selection_criteria(SelectionCriteria::ReadPreference(ReadPreference::Primary))
+        .build();
+    db.collection_with_options(name, options)
 }
 
 fn order_name(id: &str) -> String {
@@ -277,12 +302,13 @@ async fn show_top(database: &Database, season: &str, limit: &str) -> StoreResult
 
 async fn run(name: &str, peer: PeerId, database: Database) -> StoreResult<()> {
     let mut members = Members::from([(name.to_owned(), peer)]);
+    let mut viewer = tournament::Viewer::new(peer);
     for line in io::stdin().lock().lines() {
         let line = line?;
         let fields: Vec<_> = line.split_whitespace().collect();
         let result = match fields.as_slice() {
             [] => continue,
-            ["quit"] => return Ok(()),
+            ["quit"] => break,
             ["members", entries @ ..] => parse_members(entries, (name, peer)).map(|next| {
                 members = next;
                 println!("members updated");
@@ -292,6 +318,21 @@ async fn run(name: &str, peer: PeerId, database: Database) -> StoreResult<()> {
                 println!("owner={placement}");
                 Ok(())
             }
+            ["set-board", season, expected, places] => async {
+                let revision = tournament::set_board(&database, season, expected.parse()?, places.parse()?).await?;
+                println!("settings={revision}");
+                Ok(())
+            }.await,
+            ["settings", season] => tournament::settings(&database, season).await
+                .map(|(rev, places)| println!("settings={rev} places={places}")),
+            ["follow", season] => viewer.follow(season).map(|()| println!("following={season}")),
+            ["board"] => viewer.board(&database).await,
+            ["flush-views"] => viewer.flush().await.map(|()| println!("views flushed")),
+            ["views", writer] => async {
+                let count = tournament::committed_views(&database, writer.parse()?).await?;
+                println!("committed views={count}");
+                Ok(())
+            }.await,
             ["score", season, result, player, points] => {
                 submit_score(season, result, player, points, &members).await
             }
@@ -307,7 +348,7 @@ async fn run(name: &str, peer: PeerId, database: Database) -> StoreResult<()> {
                 Err(error) => Err(error),
             },
             _ => {
-                Err("use members name=peer-id ..., owner ID, ship ID, revision ID, score SEASON RESULT PLAYER POINTS, top SEASON N, rebuild SEASON, or quit".into())
+                Err("use members name=peer-id ..., owner ID, ship ID, revision ID, score SEASON RESULT PLAYER POINTS, top SEASON N, rebuild SEASON, set-board SEASON EXPECTED_REVISION PLACES, settings SEASON, follow SEASON, board, flush-views, views PEER_ID, or quit".into())
             }
         };
         if let Err(error) = result {
@@ -315,7 +356,7 @@ async fn run(name: &str, peer: PeerId, database: Database) -> StoreResult<()> {
         }
         io::stdout().flush()?;
     }
-    Ok(())
+    viewer.flush().await
 }
 
 #[tokio::main]
@@ -324,6 +365,8 @@ async fn main() -> StoreResult<()> {
     let uri = std::env::var("MONGODB_URI").map_err(|error| format!("MONGODB_URI: {error}"))?;
     if args.is_empty() {
         demo::run(&uri)
+    } else if args == ["tournament"] {
+        demo::run_tournament(&uri)
     } else if args == ["leaderboard"] {
         demo::run_leaderboard(&uri)
     } else {

@@ -55,6 +55,16 @@ async fn leaderboard_survives_score_host_exit() -> StoreResult<()> {
     .await
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires TEST_MONGODB_URI"]
+async fn tournament_serves_one_public_board_across_three_nodes() -> StoreResult<()> {
+    with_mongo(async |link| {
+        let nodes = demo::start_three(|name, seeds| child_command(name, link.uri(), seeds))?;
+        demo::tournament(nodes, "cup")
+    })
+    .await
+}
+
 async fn with_mongo(exercise: impl AsyncFnOnce(&MongoLink) -> StoreResult<()>) -> StoreResult<()> {
     let uri = env::var("TEST_MONGODB_URI")?;
     let database = format!("test_order_cluster_{}", ObjectId::new());
