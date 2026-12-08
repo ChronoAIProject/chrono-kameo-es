@@ -4,7 +4,11 @@ use ::redis::{
     streams::{StreamId, StreamRangeReply},
     Client,
 };
-use std::time::Duration;
+use std::{
+    fmt,
+    num::{NonZeroU32, NonZeroUsize},
+    time::Duration,
+};
 use tokio::sync::OnceCell;
 
 // Redis retains last-generated-id after XTRIM removes the last event.
@@ -19,24 +23,53 @@ end
 "#;
 const APPEND: &str = r#"
 if last ~= ARGV[1] then return 0 end
+local limit = tonumber(ARGV[4])
+if limit > 0 and redis.call('XLEN', KEYS[1]) >= limit then return -1 end
 redis.call('XADD', KEYS[1], ARGV[2], 'payload', ARGV[3])
 return 1
 "#;
+
+/// The expected revision matched, but this stream already holds its configured
+/// maximum number of events. The append did not change the stream.
+#[derive(Debug, PartialEq, Eq)]
+pub struct RedisStreamFull {
+    pub max_entries: u32,
+}
+
+impl fmt::Display for RedisStreamFull {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "Redis event stream reached its limit of {} entries",
+            self.max_entries
+        )
+    }
+}
+
+impl Error for RedisStreamFull {}
 
 pub(super) struct RedisEventStore {
     client: Client,
     conn: OnceCell<ConnectionManager>,
     key: String,
     replicas: u32,
+    max_entries: Option<NonZeroU32>,
 }
 
 impl RedisEventStore {
-    pub fn new(namespace: &str, stream: &str, url: &str, replicas: u32) -> StoreResult<Self> {
+    pub fn new(
+        namespace: &str,
+        stream: &str,
+        url: &str,
+        replicas: u32,
+        max_entries: Option<NonZeroU32>,
+    ) -> StoreResult<Self> {
         Ok(Self {
             client: Client::open(url).map_err(|_| "invalid REDIS_URL")?,
             conn: OnceCell::new(),
             key: format!("chrono:events:v1:{namespace}:{stream}"),
             replicas,
+            max_entries,
         })
     }
     async fn connection(&self) -> StoreResult<ConnectionManager> {
@@ -78,8 +111,9 @@ impl EventStore for RedisEventStore {
     }
     async fn append(&self, expected: i64, payload: &str) -> StoreResult<bool> {
         let next = expected.checked_add(1).ok_or("stream exhausted")?;
+        let max_entries = self.max_entries.map_or(0, NonZeroU32::get);
         // WAITAOF acknowledges writes on this pipeline's physical connection.
-        let (appended, (local, replicas)): (bool, (u32, u32)) = ::redis::pipe()
+        let (status, (local, replicas)): (i64, (u32, u32)) = ::redis::pipe()
             .cmd("EVAL")
             .arg(format!("{HEAD}{APPEND}"))
             .arg(1)
@@ -87,16 +121,20 @@ impl EventStore for RedisEventStore {
             .arg(format!("{expected}-0"))
             .arg(format!("{next}-0"))
             .arg(payload)
+            .arg(max_entries)
             .cmd("WAITAOF")
             .arg(1)
             .arg(self.replicas)
             .arg(3000)
             .query_async(&mut self.connection().await?)
             .await?;
-        if appended && (local != 1 || replicas < self.replicas) {
-            return Err("Redis AOF acknowledgement unavailable".into());
+        match status {
+            -1 => Err(RedisStreamFull { max_entries }.into()),
+            0 => Ok(false),
+            1 if local == 1 && replicas >= self.replicas => Ok(true),
+            1 => Err("Redis AOF acknowledgement unavailable".into()),
+            _ => Err("invalid Redis event append response".into()),
         }
-        Ok(appended)
     }
     async fn read(&self, after: i64, through: i64) -> StoreResult<Vec<Record>> {
         let page: StreamRangeReply = ::redis::cmd("XRANGE")
@@ -137,22 +175,69 @@ return 1"#;
         Ok(same)
     }
     async fn prune(&self, through: i64) -> StoreResult<bool> {
+        self.prune_batch(through, NonZeroUsize::new(PAGE).unwrap())
+            .await
+    }
+    async fn prune_batch(&self, through: i64, limit: NonZeroUsize) -> StoreResult<bool> {
+        if through <= 0 {
+            return Ok(false);
+        }
         let mut conn = self.connection().await?;
-        let prefix: StreamRangeReply = ::redis::cmd("XRANGE")
+        let end = format!("{through}-0");
+        // Each revision occupies one distinct ID. The first retained ID bounds
+        // this batch without downloading all the event payloads in it.
+        let (oldest, newest): (StreamRangeReply, StreamRangeReply) = ::redis::pipe()
+            .cmd("XRANGE")
             .arg(&self.key)
             .arg("-")
-            .arg(format!("{through}-0"))
+            .arg(&end)
             .arg("COUNT")
-            .arg(PAGE + 1)
+            .arg(1)
+            .cmd("XREVRANGE")
+            .arg(&self.key)
+            .arg(&end)
+            .arg("-")
+            .arg("COUNT")
+            .arg(1)
             .query_async(&mut conn)
             .await?;
-        let Some(last) = prefix.ids.iter().take(PAGE).next_back() else {
+        let (Some(first), Some(last)) = (oldest.ids.first(), newest.ids.first()) else {
             return Ok(false);
+        };
+        let first_revision = revision(&first.id)?;
+        let span = i64::try_from(limit.get() - 1).unwrap_or(i64::MAX);
+        let boundary = first_revision.saturating_add(span);
+        let more = revision(&last.id)? > boundary;
+        let last = if !more {
+            stream_record(last)?
+        } else if boundary == first_revision {
+            stream_record(first)?
+        } else {
+            let page: StreamRangeReply = ::redis::cmd("XREVRANGE")
+                .arg(&self.key)
+                .arg(format!("{boundary}-0"))
+                .arg("-")
+                .arg("COUNT")
+                .arg(1)
+                .query_async(&mut conn)
+                .await?;
+            let Some(entry) = page.ids.first() else {
+                // A concurrent trim already reclaimed this batch.
+                return Ok(more);
+            };
+            stream_record(entry)?
         };
         // A historical snapshot may cover writes that lacked replica confirmation.
         // Fence the exact trim boundary even when replay started at that snapshot.
-        let last = stream_record(last)?;
         if !self.confirmed(&last).await? {
+            if self
+                .read(last.revision - 1, last.revision)
+                .await?
+                .is_empty()
+            {
+                // Another checkpointer passed this boundary while we fenced it.
+                return Ok(more);
+            }
             return Err("Redis prune boundary changed before confirmation".into());
         }
         ::redis::cmd("XTRIM")
@@ -162,6 +247,6 @@ return 1"#;
             .arg(format!("{}-1", last.revision))
             .query_async::<u64>(&mut conn)
             .await?;
-        Ok(prefix.ids.len() > PAGE)
+        Ok(more)
     }
 }

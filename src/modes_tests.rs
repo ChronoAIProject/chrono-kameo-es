@@ -40,6 +40,7 @@ struct Gate {
     fail_head: AtomicBool,
     fail_read: AtomicBool,
     reject_validation: AtomicBool,
+    max_entries: AtomicUsize,
     pruned_through: AtomicI64,
     pruned: Semaphore,
 }
@@ -67,6 +68,13 @@ impl EventStore for Gate {
         let mut log = self.log.lock().unwrap();
         if expected != log.len() as i64 {
             return Ok(false);
+        }
+        let limit = self.max_entries.load(Ordering::Relaxed);
+        if limit > 0 && log.len() - self.pruned_through.load(Ordering::Relaxed) as usize >= limit {
+            return Err(RedisStreamFull {
+                max_entries: limit as u32,
+            }
+            .into());
         }
         log.push(Record {
             revision: expected + 1,
@@ -134,6 +142,7 @@ fn setup() -> (Arc<Gate>, Journal) {
         fail_head: AtomicBool::new(false),
         fail_read: AtomicBool::new(false),
         reject_validation: AtomicBool::new(false),
+        max_entries: AtomicUsize::new(0),
         pruned_through: AtomicI64::new(0),
         pruned: Semaphore::new(0),
     });
@@ -674,8 +683,16 @@ async fn write_behind_idle_preserves_a_head_without_queue_acknowledgement() -> S
 
     // An owner that opens an empty queue retains the journal head until it
     // has acknowledged a receipt.
-    let idle = Entity::<Counter>::write_behind(journal.clone(), NonZeroUsize::MIN, true).await?;
-    tokio::time::timeout(IDLE * 2, gate.pruned.acquire())
+    let policy = CheckpointPolicy::new(
+        true,
+        std::time::Duration::from_millis(20),
+        None,
+        NonZeroUsize::MIN,
+    )?;
+    let idle =
+        Entity::<Counter>::write_behind_with_policy(journal.clone(), NonZeroUsize::MIN, policy)
+            .await?;
+    tokio::time::timeout(std::time::Duration::from_secs(2), gate.pruned.acquire())
         .await??
         .forget();
     drop(idle);
@@ -708,16 +725,16 @@ async fn write_behind_idle_preserves_a_head_without_queue_acknowledgement() -> S
     // The promoted replica can still hold the original, already appended delivery.
     let promoted = Arc::new(MemoryQueue::new(NonZeroUsize::MIN));
     promoted.enqueue(head).await?;
-    let recovered = Entity::<Counter>::write_behind_with_queue(
+    let recovered = Entity::<Counter>::write_behind_with_queue_and_policy(
         journal.clone(),
         NonZeroUsize::MIN,
-        true,
+        policy,
         promoted.clone(),
     )
     .await?;
     recovered.flush().await?;
     assert!(promoted.receive().await?.is_none());
-    tokio::time::timeout(IDLE * 2, gate.pruned.acquire())
+    tokio::time::timeout(std::time::Duration::from_secs(2), gate.pruned.acquire())
         .await??
         .forget();
     assert!(gate.read(0, 2).await?.is_empty());
@@ -767,4 +784,144 @@ async fn ambiguous_queue_admission_stops_commands_and_flush_until_reopen() {
             .unwrap();
     recovered.flush().await.unwrap();
     assert_eq!(journal.restore::<Counter>().await.unwrap().0.state.0, 4);
+}
+
+#[tokio::test]
+async fn checkpoint_threshold_counts_recovered_events_from_the_last_snapshot() -> StoreResult<()> {
+    use std::time::Duration;
+    let idle = Duration::from_secs(3600);
+    let batch = NonZeroUsize::MIN;
+    assert!(CheckpointPolicy::new(true, Duration::ZERO, None, batch).is_err());
+    let policy = CheckpointPolicy::new(true, idle, NonZeroUsize::new(3), batch)?;
+    for buffered in [false, true] {
+        let (gate, journal) = setup();
+        let mut current = Versioned::<Counter>::default();
+        gate.permit.add_permits(8);
+        for _ in 0..5 {
+            assert!(journal.commit(&mut current, 1).await?);
+        }
+        journal.checkpoint::<Counter>(false).await?;
+        assert!(journal.commit(&mut current, 1).await?);
+        let mut entity = if buffered {
+            Entity::write_behind_with_policy(journal.clone(), batch, policy).await?
+        } else {
+            Entity::open_with_policy(journal.clone(), policy)
+        };
+        assert_eq!(
+            entity.execute(|_: &Counter| Ok::<_, ()>(1)).await.unwrap(),
+            7
+        );
+        entity.flush().await?;
+        tokio::task::yield_now().await;
+        assert_eq!(journal.0.states.load().await?.unwrap().revision, 5);
+        assert_eq!(entity.execute(|_| Ok::<_, ()>(1)).await.unwrap(), 8);
+        entity.flush().await?;
+        // The one-hour idle timer cannot have expired. Eight distinct trims
+        // prove that work continued after the first one-entry batch.
+        tokio::time::timeout(Duration::from_secs(2), gate.pruned.acquire_many(8))
+            .await??
+            .forget();
+        let (state, snapshot) = journal.restore::<Counter>().await?;
+        assert_eq!((state.state.0, state.revision, snapshot), (8, 8, 8));
+        assert!(gate.read(0, 8).await?.is_empty());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn full_stream_recovers_queued_events_after_snapshot_failure() -> StoreResult<()> {
+    use crate::queue::{MemoryQueue, WriteQueue};
+    struct OfflineSnapshots;
+    #[async_trait]
+    impl StateStore for OfflineSnapshots {
+        async fn load(&self) -> StoreResult<Option<Record>> {
+            Ok(None)
+        }
+        async fn save(&self, _: &Record) -> StoreResult<()> {
+            Err("snapshot store offline".into())
+        }
+    }
+
+    let (gate, journal) = setup();
+
+    gate.permit.add_permits(8);
+    let mut current = Versioned::<Counter>::default();
+    for amount in [1, 2, 3, 4, 5] {
+        assert!(journal.commit(&mut current, amount).await?);
+    }
+    // The cap is lowered on a populated stream. Several batches must drain
+    // before recovery can append the next waiting delivery.
+    gate.max_entries.store(2, Ordering::Relaxed);
+    let queue = Arc::new(MemoryQueue::new(NonZeroUsize::MIN));
+    let offline = Journal(Stores {
+        events: gate.clone(),
+        states: Arc::new(OfflineSnapshots),
+    });
+    let policy = CheckpointPolicy::new(
+        true,
+        std::time::Duration::from_secs(3600),
+        None,
+        NonZeroUsize::MIN,
+    )?;
+    let mut owner = Entity::<Counter>::write_behind_with_queue_and_policy(
+        offline,
+        NonZeroUsize::MIN,
+        policy,
+        queue.clone(),
+    )
+    .await?;
+    assert_eq!(owner.execute(|_| Ok::<_, ()>(7)).await.unwrap(), 6);
+    assert_eq!(
+        owner.flush().await.unwrap_err().to_string(),
+        "snapshot store offline"
+    );
+    assert_eq!(gate.read(0, 6).await?.len(), 5);
+    assert_eq!(queue.receive().await?.unwrap().record.revision, 6);
+    drop(owner);
+    let reopened = Entity::<Counter>::write_behind_with_queue_and_policy(
+        journal.clone(),
+        NonZeroUsize::MIN,
+        policy,
+        queue.clone(),
+    )
+    .await?;
+    reopened.flush().await?;
+    assert!(queue.receive().await?.is_none());
+    let (restored, snapshot) = journal.restore::<Counter>().await?;
+    assert_eq!((restored.revision, restored.state.0, snapshot), (6, 22, 5));
+    assert_eq!(gate.read(0, 6).await?[0].revision, 5);
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_durable_owner_can_reclaim_a_full_stream_while_preserving_its_foreign_head(
+) -> StoreResult<()> {
+    let (gate, journal) = setup();
+    gate.max_entries.store(3, Ordering::Relaxed);
+    gate.permit.add_permits(8);
+    let policy = CheckpointPolicy::new(
+        true,
+        std::time::Duration::from_secs(3600),
+        None,
+        NonZeroUsize::MIN,
+    )?;
+    let mut owner = Entity::<Counter>::open_with_policy(journal.clone(), policy);
+    assert_eq!(owner.execute(|_| Ok::<_, ()>(1)).await.unwrap(), 1);
+    let (mut current, _) = journal.restore::<Counter>().await?;
+    for _ in 0..2 {
+        assert!(journal.commit(&mut current, 1).await?);
+    }
+    journal.checkpoint::<Counter>(false).await?;
+    gate.prune(1).await?;
+    assert!(journal.commit(&mut current, 1).await?);
+    let full = owner.execute(|_| Ok::<_, ()>(5)).await.unwrap_err();
+    assert!(matches!(full, CommandError::Unavailable(err) if err.is::<RedisStreamFull>()));
+    let retained = gate.read(0, 4).await?;
+    assert_eq!(
+        retained.iter().map(|r| r.revision).collect::<Vec<_>>(),
+        [3, 4]
+    );
+    assert_eq!(owner.execute(|_| Ok::<_, ()>(5)).await.unwrap(), 5);
+    assert_eq!(journal.restore::<Counter>().await?.0.state.0, 9);
+    Ok(())
 }

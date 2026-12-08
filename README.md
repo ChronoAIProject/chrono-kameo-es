@@ -179,6 +179,31 @@ Redis 的 `EventStore::head` 和 `read` 报告可见数据，追加确认超时�
 
 `Entity::open(journal, true)` 开启空闲清理。空闲 5 秒后后台写快照，每轮最多清理 256 条已覆盖事件。持久优先实体可清理到当前句柄最后一次成功提交的版本，以持久快照覆盖的版本为上限。尚无成功提交的句柄和独立维护任务 `Journal::checkpoint::<A>(true)` 都清理到快照版本的前一条，保留同一条流的 FIFO 写者在丢失确认后可能重投的载荷。写回实体开启清理时，启动后先保留恢复时的最后一条事件。当前句柄成功确认消费后，后台任务可清理到该回执对应的版本。首次读取和后续的逐条消费确认保证写回进程在旧回执持久消费前无法追加下一条事件。
 
+持续写入的流可以同时配置空闲时间、新增事件数和每轮最多删除的条数。使用包含 `CheckpointPolicy` 的仓库修订时，以下示例为一条订单流设置 2 秒空闲时间，每新增 128 条事件触发快照，每轮最多清理 64 条。Redis 追加时对流内实际保留的条目执行 1024 条的上限。
+
+```rust,ignore
+use chrono_kameo_es::{providers, CheckpointPolicy, Entity, Journal};
+use std::{collections::HashMap, num::NonZeroUsize, time::Duration};
+
+let settings = HashMap::from([
+    ("EVENT_STORE_PROVIDER".into(), "redis".into()),
+    ("REDIS_URL".into(), redis_url),
+    ("REDIS_EVENT_MAX_ENTRIES".into(), "1024".into()),
+]);
+let journal = Journal(providers(&db, "order/42", &settings)?);
+let policy = CheckpointPolicy::new(
+    true,
+    Duration::from_secs(2),
+    NonZeroUsize::new(128),
+    NonZeroUsize::new(64).unwrap(),
+)?;
+let order = Entity::<Order>::open_with_policy(journal, policy);
+```
+
+同一流的所有写者须采用相同的 `REDIS_EVENT_MAX_ENTRIES`，更改时协调切换。有效范围为 2 到 4,294,967,295。省略时不限制条数。最小值 2 给冷启动恢复保留一个可能待确认的末尾事件，并允许清理后再追加。条数按每条 Redis Stream 独立计算，内存字节数还取决于事件大小和流的数量。
+
+降低上限时，已有数据会保留，长度回落到新上限以下后才可追加。适配器在同一个 Lua 调用内检查预期版本和长度，容量已满时返回 `RedisStreamFull`。持久优先实体开启清理后会尝试回收一批已覆盖事件，调用方收到该容量错误后可重试命令。写回模式可用 `write_behind_with_policy` 或 `write_behind_with_queue_and_policy` 传入同一策略，`flush()` 确认入队事件已持久追加并完成消费确认。清理只处理 MongoDB 快照和消费确认允许删除的范围。需要保留逐条历史的流应另行安排归档或容量。
+
 若旧版写者曾在 Redis 副本不可用时多次重启，升级时先停止旧写者和该流的清理，保留快照和日志。恢复原队列的 AOF 确认条件，或提升包含已确认写入的副本，再用新版打开同一队列并成功 `flush()` 后恢复清理。新版仍使用原 stream 和回执。若旧版清理已删除待重投载荷，重开会报错并保留回执，须从备份恢复对应载荷。
 
 直接调用 `EventStore::prune` 的应用须自行提供持久快照和写回消费确认共同覆盖的版本。默认示例保留日志。若审计或未来投影需要逐条历史，应保留日志并备份。丢弃最后一个实体后，后台工作会随发送端关闭而结束。

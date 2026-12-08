@@ -224,18 +224,19 @@ impl Journal {
     /// writer that may have advanced past unconfirmed deletions.
     /// A true result means there is more eligible log to remove.
     pub async fn checkpoint<A: Aggregate>(&self, prune: bool) -> StoreResult<bool> {
-        self.checkpoint_through::<A>(prune, None).await
+        let policy = CheckpointPolicy::from(prune);
+        Ok(self.checkpoint_through::<A>(policy, None).await?.1)
     }
 
     /// An owner can prune through its last confirmed command or queue receipt.
     pub(crate) async fn checkpoint_through<A: Aggregate>(
         &self,
-        prune: bool,
+        policy: CheckpointPolicy,
         confirmed: Option<i64>,
-    ) -> StoreResult<bool> {
+    ) -> StoreResult<(i64, bool)> {
         let (current, previous) = self.restore::<A>().await?;
         if current.revision == 0 {
-            return Ok(false);
+            return Ok((0, false));
         }
         if current.revision > previous {
             let snapshot = Record {
@@ -245,9 +246,14 @@ impl Journal {
             self.0.states.save(&snapshot).await?;
         }
         let through = confirmed.map_or(current.revision - 1, |rev| rev.min(current.revision));
-        if prune && through > 0 {
-            return self.0.events.prune(through).await;
-        }
-        Ok(false)
+        let more = if policy.prune && through > 0 {
+            self.0
+                .events
+                .prune_batch(through, policy.prune_batch)
+                .await?
+        } else {
+            false
+        };
+        Ok((current.revision, more))
     }
 }
