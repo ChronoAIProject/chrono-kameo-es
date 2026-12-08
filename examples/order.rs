@@ -1,4 +1,4 @@
-//! Run without arguments for an in-memory order. Persistent commands use MONGODB_URI.
+//! Three local order processes. Persistent commands use MONGODB_URI.
 use chrono_kameo_es::{
     projection::MongoProjection, providers, queue, CommandError, Entity, Journal, StoreResult,
 };
@@ -15,13 +15,15 @@ use mongodb::{
     },
     Client, Database, IndexModel,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{collections::HashMap, num::NonZeroUsize, ops::Range, time::Duration};
 
 // In simple (binary) collation, this range contains exactly the order namespace.
 const ORDER_STREAMS: Range<&str> = "order/".."order0";
 
+#[path = "order/instances.rs"]
+mod instances;
 #[path = "support/order.rs"]
 mod model;
 #[cfg(test)]
@@ -168,33 +170,53 @@ async fn reconcile(db: &Database, settings: &HashMap<String, String>) -> StoreRe
     Ok(count)
 }
 
-#[tokio::main]
-async fn main() -> StoreResult<()> {
-    run(std::env::args().skip(1)).await
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+enum Request {
+    MemoryDemo,
+    Ship(String),
+    Project(String),
+    Reconcile,
 }
 
-async fn run(mut args: impl Iterator<Item = String>) -> StoreResult<()> {
-    let Some(command) = args.next() else {
-        println!("In-memory demo (state is discarded on exit)");
-        return ship_order(Entity::memory()).await;
-    };
-    let settings = std::env::vars().collect();
-    match (command.as_str(), args.next().as_deref(), args.next()) {
-        ("ship", Some(id), None) => ship(id, &settings).await?,
-        ("project", Some(id), None) => {
-            let db = database().await?;
-            let journal = order_journal(&db, id, &settings)?;
-            let target = order_projection(&db).await?;
-            let revision = require_projected_revision(project_order(&journal, &target, id).await?)?;
-            println!("Projected revision {revision}");
+impl Request {
+    fn parse(args: &[String]) -> StoreResult<Self> {
+        match args {
+            [] => Ok(Self::MemoryDemo),
+            [command, id] if command == "ship" => Ok(Self::Ship(id.clone())),
+            [command, id] if command == "project" => Ok(Self::Project(id.clone())),
+            [command] if command == "reconcile" => Ok(Self::Reconcile),
+            _ => Err("usage: order | order ship|project ORDER_ID | order reconcile".into()),
         }
-        ("reconcile", None, None) => {
-            let count = reconcile(&database().await?, &settings).await?;
-            println!("Reconciled {count} orders");
-        }
-        _ => return Err("usage: order | order ship|project ORDER_ID | order reconcile".into()),
     }
-    Ok(())
+
+    async fn execute(self) -> StoreResult<()> {
+        match self {
+            Self::MemoryDemo => ship_order(Entity::memory()).await?,
+            Self::Ship(id) => ship(&id, &std::env::vars().collect()).await?,
+            Self::Project(id) => {
+                let db = database().await?;
+                let journal = order_journal(&db, &id, &std::env::vars().collect())?;
+                let target = order_projection(&db).await?;
+                let revision =
+                    require_projected_revision(project_order(&journal, &target, &id).await?)?;
+                println!("Projected revision {revision}");
+            }
+            Self::Reconcile => {
+                let count = reconcile(&database().await?, &std::env::vars().collect()).await?;
+                println!("Reconciled {count} orders");
+            }
+        }
+        Ok(())
+    }
+}
+
+fn main() -> StoreResult<()> {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    if args == ["--instance"] {
+        instances::serve()
+    } else {
+        instances::run(Request::parse(&args)?)
+    }
 }
 
 #[cfg(test)]
@@ -202,11 +224,6 @@ mod tests {
     use super::*;
     use chrono_kameo_es::{projection::ProjectionStore, Record};
     use mongodb::bson::oid::ObjectId;
-
-    #[tokio::test]
-    async fn no_arguments_ship_an_in_memory_order() -> StoreResult<()> {
-        run(std::iter::empty()).await
-    }
 
     #[test]
     fn empty_order_projection_is_reported_as_missing() {
