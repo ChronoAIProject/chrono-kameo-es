@@ -32,6 +32,20 @@
         "One command API supports volatile memory, bounded ordered write-behind with explicit flush, and durable-first writes. The selection guide compares acknowledgement, loss, query and scaling contracts.",
         "A bounded memory queue is the default for write-behind. Redis Streams and Kafka can independently queue pending events, resume before new commands, and confirm consumption after a durable journal write."
       ]
+    },
+    {
+      "id": "chrono-kameo-es/cluster-leaderboard",
+      "title": "Aggregate durable results into a season leaderboard across three Kameo nodes",
+      "behavior": "Cluster clients record immutable season/result contributions and query total points per player from a shared MongoDB projection.",
+      "acceptance": [
+        "Three concurrent submissions of the same result produce one contribution. Reusing the key with a different player or points reports a conflict.",
+        "Top N isolates one season, sums multiple results per player, orders totals descending and breaks ties by binary player ID ascending. An empty season returns an empty list.",
+        "Replaying the original result or rebuilding the season from committed streams repairs a missing projection. Retrying a rebuild does not add points.",
+        "The three-node CLI verifies the same ranking from each node, then stops the selected write host, updates membership and checks replay and a new score from the surviving nodes."
+      ],
+      "evidence": [
+        "https://github.com/ChronoAIProject/chrono-kameo-es/issues/42"
+      ]
     }
   ],
   "deliveries": []

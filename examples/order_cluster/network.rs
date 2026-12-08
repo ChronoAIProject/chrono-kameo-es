@@ -39,6 +39,8 @@ pub async fn start(
                 key.public(),
             )),
         })?
+        // An idle terminal can resume through any member of this fixed mesh.
+        .with_swarm_config(|cfg| cfg.with_idle_connection_timeout(Duration::from_secs(u64::MAX)))
         .build();
 
     let peer_id = *swarm.local_peer_id();

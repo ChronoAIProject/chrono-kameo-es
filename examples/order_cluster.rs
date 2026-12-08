@@ -1,6 +1,8 @@
 //! Run the three-peer activation and recovery demo against a shared MongoDB journal.
 #[path = "order_cluster/demo.rs"]
 mod demo;
+#[path = "order_cluster/leaderboard.rs"]
+mod leaderboard;
 #[path = "support/order.rs"]
 mod model;
 #[path = "order_cluster/network.rs"]
@@ -104,6 +106,32 @@ impl Message<Activate> for OrderHost {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+struct Score {
+    season: String,
+    result: String,
+    player: String,
+    points: i32,
+}
+
+#[remote_message]
+impl Message<Score> for OrderHost {
+    type Reply = Result<String, String>;
+
+    async fn handle(&mut self, score: Score, _: &mut Context<Self, Self::Reply>) -> Self::Reply {
+        leaderboard::score(
+            &self.database,
+            &score.season,
+            &score.result,
+            &score.player,
+            score.points,
+        )
+        .await
+        .map(str::to_owned)
+        .map_err(|error| error.to_string())
+    }
+}
+
 fn order_name(id: &str) -> String {
     format!("order/{id}")
 }
@@ -175,6 +203,13 @@ where
     Ok(None)
 }
 
+async fn selected_host(id: &str, members: &Members) -> StoreResult<RemoteActorRef<OrderHost>> {
+    let (name, peer) = owner(id, members).ok_or("no configured members")?;
+    find::<OrderHost>(host_name(name), |found| *found == peer)
+        .await?
+        .ok_or_else(|| format!("selected node {name} is unavailable").into())
+}
+
 async fn route(
     id: &str,
     members: &Members,
@@ -187,10 +222,7 @@ async fn route(
         return Ok(("lookup", actor));
     }
 
-    let (name, peer) = owner(id, members).ok_or("no configured members")?;
-    let host = find::<OrderHost>(host_name(name), |found| *found == peer)
-        .await?
-        .ok_or_else(|| format!("selected node {name} is unavailable"))?;
+    let host = selected_host(id, members).await?;
     let actor = host
         .ask(&Activate(id.to_owned()))
         .await
@@ -215,6 +247,34 @@ async fn ship(id: &str, members: &Members) -> StoreResult<()> {
     Ok(())
 }
 
+async fn submit_score(
+    season: &str,
+    result: &str,
+    player: &str,
+    points: &str,
+    members: &Members,
+) -> StoreResult<()> {
+    let score = Score {
+        season: season.into(),
+        result: result.into(),
+        player: player.into(),
+        points: points.parse()?,
+    };
+    let host = selected_host(&leaderboard::stream_name(season, result), members).await?;
+    let outcome = host.ask(&score).await.map_err(|error| match error {
+        RemoteSendError::HandlerError(reason) => reason,
+        error => error.to_string(),
+    })?;
+    println!("score={outcome}");
+    Ok(())
+}
+
+async fn show_top(database: &Database, season: &str, limit: &str) -> StoreResult<()> {
+    let rows = leaderboard::top(database, season, limit.parse()?).await?;
+    println!("top={}", serde_json::to_string(&rows)?);
+    Ok(())
+}
+
 async fn run(name: &str, peer: PeerId, database: Database) -> StoreResult<()> {
     let mut members = Members::from([(name.to_owned(), peer)]);
     for line in io::stdin().lock().lines() {
@@ -232,6 +292,13 @@ async fn run(name: &str, peer: PeerId, database: Database) -> StoreResult<()> {
                 println!("owner={placement}");
                 Ok(())
             }
+            ["score", season, result, player, points] => {
+                submit_score(season, result, player, points, &members).await
+            }
+            ["top", season, limit] => show_top(&database, season, limit).await,
+            ["rebuild", season] => leaderboard::rebuild(&database, season)
+                .await
+                .map(|count| println!("rebuilt={count}")),
             ["ship", id] if valid_name(id) => ship(id, &members).await,
             ["revision", id] if valid_name(id) => match journal(&database, id) {
                 Ok(journal) => journal.restore::<Order>().await.map(|(order, _)| {
@@ -240,7 +307,7 @@ async fn run(name: &str, peer: PeerId, database: Database) -> StoreResult<()> {
                 Err(error) => Err(error),
             },
             _ => {
-                Err("use members name=peer-id ..., owner ID, ship ID, revision ID, or quit".into())
+                Err("use members name=peer-id ..., owner ID, ship ID, revision ID, score SEASON RESULT PLAYER POINTS, top SEASON N, rebuild SEASON, or quit".into())
             }
         };
         if let Err(error) = result {
@@ -257,6 +324,8 @@ async fn main() -> StoreResult<()> {
     let uri = std::env::var("MONGODB_URI").map_err(|error| format!("MONGODB_URI: {error}"))?;
     if args.is_empty() {
         demo::run(&uri)
+    } else if args == ["leaderboard"] {
+        demo::run_leaderboard(&uri)
     } else {
         run_node(&args, &uri).await
     }
@@ -293,6 +362,7 @@ async fn run_node(args: &[String], mongo_uri: &str) -> StoreResult<()> {
     let shutdown = host.wait_for_shutdown_result().await;
     swarm.abort();
     let _ = swarm.await;
+    client.shutdown().await;
     result?;
     shutdown?;
     Ok(())

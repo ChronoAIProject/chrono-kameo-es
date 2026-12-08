@@ -35,6 +35,28 @@ cargo run --locked --example order_cluster -- north /ip4/127.0.0.1/tcp/0 EAST_LI
 
 在每个终端输入相同的 `members east=EAST_PEER west=WEST_PEER north=NORTH_PEER`，三个占位符分别替换成对应节点打印的 Peer ID。在任一终端用 `owner 42` 查看宿主，用 `ship 42` 发货，再从另一个终端用 `revision 42` 读取事件版本。输入 `quit` 退出对应节点。停止宿主后，在**两个**幸存节点上都用 `members` 设置剩余名单，再执行 `ship 42` 检查恢复。集群的成员变更由演练程序或操作者负责。[成员、写入与故障边界](docs/storage-contracts.md#三节点订单示例)
 
+## 三节点赛季积分榜
+
+要看多条事件如何汇总成一份榜单，可以在同一套集群中运行积分演练。使用新的专用 MongoDB 数据库，让事件、快照和榜单集合采用默认的二进制排序规则（`simple`）。
+
+```sh
+export MONGODB_URI=mongodb://127.0.0.1:27017/leaderboard_demo
+cargo run --locked --example order_cluster -- leaderboard
+```
+
+每次运行启动三个 Kameo 节点并生成新的赛季 ID。三个节点同时提交同一笔 7 分的比赛结果，随后补录其他场次。`alice` 的两场比赛合计 12 分，`bob` 和 `cara` 各 10 分。同分时按玩家 ID 升序排列，前三名依次为 `alice`、`bob`、`cara`，前两名只包含 `alice` 和 `bob`。演练强制停止首场结果的宿主，更新两名幸存者的名单，再给 `cara` 记 3 分。此时两端读到的前三名为 `cara 13`、`alice 12`、`bob 10`。
+
+如需手工计分，按上一节启动三个节点并设置 `members`。在任一节点输入以下命令，换一个节点也能查同一份榜单。
+
+```text
+score spring game-1 alice 7
+score spring game-2 alice 5
+score spring game-3 bob 10
+top spring 2
+```
+
+查询输出 `top=[["alice",12],["bob",10]]`。重复第一条命令得到 `score=duplicate`。用 `game-1` 提交不同玩家或分值会得到 `error=conflicting result`。若计分事件已写入，但进程在更新榜单前退出，可重发原命令或在幸存节点执行 `rebuild spring` 补回该赛季的贡献，再查 `top spring 2`。[计分、投影与恢复合同](docs/storage-contracts.md#赛季积分榜)
+
 ## 写入、索引与扩容选型表
 
 先选**哪一步完成后可以向调用方返回成功**，再选事件存放位置和读侧索引。每行是一套可直接采用的组合。
