@@ -3,14 +3,22 @@
 mod bench_worker;
 #[path = "order_cluster/benchmark.rs"]
 mod benchmark;
+#[path = "order_cluster/broadcast.rs"]
+mod broadcast;
 #[path = "order_cluster/demo.rs"]
 mod demo;
 #[path = "order_cluster/leaderboard.rs"]
 mod leaderboard;
+#[path = "order_cluster/live_demo.rs"]
+mod live_demo;
 #[path = "support/order.rs"]
 mod model;
 #[path = "order_cluster/network.rs"]
 mod network;
+#[path = "order_cluster/presence.rs"]
+mod presence;
+#[path = "order_cluster/realtime.rs"]
+mod realtime;
 #[path = "order_cluster/tournament.rs"]
 mod tournament;
 
@@ -314,6 +322,7 @@ async fn show_top(database: &Database, season: &str, limit: &str) -> StoreResult
 async fn run(name: &str, peer: PeerId, database: Database) -> StoreResult<()> {
     let mut members = Members::from([(name.to_owned(), peer)]);
     let mut viewer = tournament::Viewer::new(peer);
+    let mut audience = realtime::Audience::default();
     for line in io::stdin().lock().lines() {
         let line = line?;
         let fields: Vec<_> = line.split_whitespace().collect();
@@ -344,6 +353,7 @@ async fn run(name: &str, peer: PeerId, database: Database) -> StoreResult<()> {
                 println!("committed views={count}");
                 Ok(())
             }.await,
+            ["subscribe" | "unsubscribe" | "receive" | "notice" | "heartbeat" | "online", ..] => audience.execute(&fields).await,
             ["bench-phase", args @ ..] => bench_worker::run(&database, &members, args).await,
             ["score", season, result, player, points] => {
                 submit_score(season, result, player, points, &members).await
@@ -381,6 +391,19 @@ async fn main() -> StoreResult<()> {
         && !args.get(1).is_some_and(|arg| arg.starts_with('/'))
     {
         benchmark::run(&uri, &args[1..])
+    } else if args.first().is_some_and(|arg| arg == "realtime")
+        && !args.get(1).is_some_and(|arg| arg.starts_with('/'))
+    {
+        let samples = match &args[1..] {
+            [] => 100,
+            [count] => count.parse()?,
+            _ => return Err("usage: order_cluster realtime [SAMPLES]".into()),
+        };
+        if !(1..=10_000).contains(&samples) {
+            return Err("samples must be in 1..=10000".into());
+        }
+        std::env::var("REDIS_URL").map_err(|error| format!("REDIS_URL: {error}"))?;
+        live_demo::run(&uri, samples)
     } else if args == ["tournament"] {
         demo::run_tournament(&uri)
     } else if args == ["leaderboard"] {

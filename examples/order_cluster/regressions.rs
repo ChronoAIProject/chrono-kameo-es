@@ -92,6 +92,60 @@ async fn benchmark_checks_concurrent_scores_duplicates_and_reads() -> StoreResul
     .await
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires TEST_MONGODB_URI and TEST_REDIS_URL"]
+async fn realtime_delivers_to_both_subscribers_and_expires_presence() -> StoreResult<()> {
+    let redis = env::var("TEST_REDIS_URL")?;
+    with_mongo(async |link| {
+        let nodes = demo::start_three(|name, seeds| {
+            let mut command = child_command(name, link.uri(), seeds)?;
+            command.env("REDIS_URL", &redis);
+            Ok(command)
+        })?;
+        let season = format!("live-{}", ObjectId::new());
+        let report = serde_json::to_value(super::live_demo::exercise(nodes, &season, 8)?)?;
+        assert_eq!(report["broadcasts"], 8);
+        assert_eq!(report["deliveries"], 16);
+        assert!(report["wall_ns"].as_u64().unwrap() > 0);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires TEST_MONGODB_URI"]
+async fn unavailable_redis_still_allows_durable_scores_and_rankings() -> StoreResult<()> {
+    with_mongo(async |link| {
+        let mut nodes = demo::start_three(|name, seeds| {
+            let mut command = child_command(name, link.uri(), seeds)?;
+            // TCP port zero has no listener, so every node sees a connection failure.
+            command.env("REDIS_URL", "redis://127.0.0.1:0/");
+            Ok(command)
+        })?;
+        for (input, index) in [
+            ("notice isolated hello", 0),
+            ("subscribe isolated", 1),
+            ("heartbeat isolated viewer 1000", 2),
+        ] {
+            let response = nodes[index].0.command(input)?;
+            require(response.starts_with("error="), || {
+                format!("unavailable Redis returned {response:?} for {input}")
+            })?;
+        }
+        nodes[1]
+            .0
+            .expect("score isolated game alice 7", "score=recorded")?;
+        nodes[0]
+            .0
+            .expect("score isolated game alice 7", "score=duplicate")?;
+        nodes[2]
+            .0
+            .expect("top isolated 1", r#"top=[["alice",7]]"#)?;
+        demo::quit_nodes(nodes)
+    })
+    .await
+}
+
 async fn with_mongo(exercise: impl AsyncFnOnce(&MongoLink) -> StoreResult<()>) -> StoreResult<()> {
     let uri = env::var("TEST_MONGODB_URI")?;
     let database = format!("test_order_cluster_{}", ObjectId::new());

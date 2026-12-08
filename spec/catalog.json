@@ -74,6 +74,19 @@
       "evidence": [
         "https://github.com/ChronoAIProject/chrono-kameo-es/issues/49"
       ]
+    },
+    {
+      "id": "chrono-kameo-es/redis-live-audience",
+      "title": "Live tournament announcements and audience presence on three nodes",
+      "behavior": "Spectators on different application nodes receive transient season announcements and share a unique active-session count via Redis. The existing MongoDB scoring path records official results.",
+      "acceptance": [
+        "Publishing after subscription acknowledgement delivers the same message to both listening nodes in that season. An offline subscriber misses announcements, and explicit resubscription resumes new delivery. Waiting has a finite deadline.",
+        "Redis server time controls session leases. Concurrent heartbeats renew one member per session per season, expired members are excluded, and the final lease reclaims the key.",
+        "An unreachable Redis produces a command error while scoring and ranked reads still succeed. The local launcher verifies fan-out to two readers per sample and reports throughput and per-broadcast latency percentiles."
+      ],
+      "evidence": [
+        "https://github.com/ChronoAIProject/chrono-kameo-es/issues/59"
+      ]
     }
   ],
   "deliveries": []

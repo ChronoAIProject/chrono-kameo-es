@@ -33,6 +33,17 @@ cargo run --locked --example order_cluster -- tournament
 
 公开榜只需 MongoDB。这个演练的五条结果用来验证一致性。评估生产环境时，先看高峰期同一赛季、同一名额的重复查询占比、MongoDB 聚合耗时和接口 P95。如果热门榜单持续超过延迟目标，且观众能接受短时旧排名，再考虑 Redis 查询缓存。缓存键需要区分赛季和名额；过期时间由允许的陈旧时长决定。缓存未命中或 Redis 暂不可用时回源投影。正式计分、判重和结算仍以持久事件为准。Redis Streams 用作持久队列是另一个选择，它解决的是待写事件的恢复。[写入确认与故障边界](docs/storage-contracts.md#赛事公开榜)
 
+### 三节点实时播报和在线观众
+
+场务在一个节点发布提示，另外两个节点通过 Redis Pub/Sub 同时接收。同一观众在不同节点发送心跳时，Redis 有序集合只计一个在线会话；心跳停止后租期自动到期。正式积分仍可从 MongoDB 恢复。
+
+```sh
+MONGODB_URI=mongodb://127.0.0.1:27017/realtime_demo REDIS_URL=redis://127.0.0.1:6379/ \
+  cargo run --release --locked --example order_cluster -- realtime 500
+```
+
+运行器自动创建三个应用进程，校验广播、重新订阅、在线人数和正式积分，再测量 500 条广播各自到达两个接收节点的耗时。[架构、手动命令和实测数据](docs/realtime-audience.md)
+
 ### 本机三节点压测
 
 在本机启动 MongoDB，指定一个专用演示数据库。下面的命令分别执行 1,200 笔新计分、300 次同一结果重投和 300 次同一赛季 Top 10 查询。每节点最多同时发出 4 个请求。

@@ -418,6 +418,13 @@
       "edges": []
     },
     {
+      "path": "docs/realtime-audience.md",
+      "owner": "host",
+      "surface": "documentation",
+      "cost": "unmeasured",
+      "edges": []
+    },
+    {
       "path": "docs/storage-contracts.md",
       "owner": "host",
       "surface": "documentation",
@@ -497,6 +504,18 @@
       ]
     },
     {
+      "path": "examples/order_cluster/broadcast.rs",
+      "owner": "kameo",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:kameo-tests"
+        }
+      ]
+    },
+    {
       "path": "examples/order_cluster/leaderboard.rs",
       "owner": "kameo",
       "surface": "product",
@@ -509,7 +528,43 @@
       ]
     },
     {
+      "path": "examples/order_cluster/live_demo.rs",
+      "owner": "kameo",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:kameo-tests"
+        }
+      ]
+    },
+    {
       "path": "examples/order_cluster/network.rs",
+      "owner": "kameo",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:kameo-tests"
+        }
+      ]
+    },
+    {
+      "path": "examples/order_cluster/presence.rs",
+      "owner": "kameo",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:kameo-tests"
+        }
+      ]
+    },
+    {
+      "path": "examples/order_cluster/realtime.rs",
       "owner": "kameo",
       "surface": "product",
       "cost": "unmeasured",
