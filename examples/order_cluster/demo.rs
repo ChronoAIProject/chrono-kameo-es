@@ -26,6 +26,10 @@ pub(super) fn run_leaderboard(uri: &str) -> StoreResult<()> {
     score_and_recover(nodes, &season)
 }
 
+pub(super) fn run_tournament(uri: &str) -> StoreResult<()> {
+    tournament(start_local(uri)?, &format!("cup-{}", ObjectId::new()))
+}
+
 fn start_local(uri: &str) -> StoreResult<Vec<(Node, Ready)>> {
     start_three(|name, seeds| {
         let mut command = Command::new(env::current_exe()?);
@@ -119,8 +123,14 @@ pub(super) fn ship_and_recover(mut nodes: Vec<(Node, Ready)>, id: &str) -> Store
 }
 
 pub(super) fn score_and_recover(mut nodes: Vec<(Node, Ready)>, season: &str) -> StoreResult<()> {
+    play_qualifiers(&mut nodes, season)?;
+    play_final_after_failover(&mut nodes, season)?;
+    quit_nodes(nodes)
+}
+
+fn play_qualifiers(nodes: &mut [(Node, Ready)], season: &str) -> StoreResult<()> {
     let first = format!("score {season} g1 alice 7");
-    for (node, _) in &mut nodes {
+    for (node, _) in nodes.iter_mut() {
         node.send(&first)?;
     }
     let mut outcomes: Vec<_> = nodes
@@ -143,21 +153,26 @@ pub(super) fn score_and_recover(mut nodes: Vec<(Node, Ready)>, season: &str) -> 
         &format!("score {season} g1 alice 8"),
         "error=conflicting result",
     )?;
-    for (node, _) in &mut nodes {
+    for (node, _) in nodes.iter_mut() {
         node.expect(
             &format!("top {season} 2"),
             r#"top=[["alice",12],["bob",10]]"#,
         )?;
     }
 
-    let key = leaderboard::stream_name(season, "g1");
-    let members = member_list(&nodes);
-    let (host, _) = owner(&key, &members).ok_or("missing score host")?;
-    crash_host(&mut nodes, host)?;
-    expect_unavailable(&mut nodes[0].0, &first, host)?;
-    configure(&mut nodes)?;
+    Ok(())
+}
 
-    for (node, _) in &mut nodes {
+fn play_final_after_failover(nodes: &mut Vec<(Node, Ready)>, season: &str) -> StoreResult<()> {
+    let first = format!("score {season} g1 alice 7");
+    let key = leaderboard::stream_name(season, "g1");
+    let members = member_list(nodes);
+    let (host, _) = owner(&key, &members).ok_or("missing score host")?;
+    crash_host(nodes, host)?;
+    expect_unavailable(&mut nodes[0].0, &first, host)?;
+    configure(nodes)?;
+
+    for (node, _) in nodes.iter_mut() {
         node.expect(&first, "score=duplicate")?;
         node.expect(
             &format!("top {season} 3"),
@@ -170,12 +185,85 @@ pub(super) fn score_and_recover(mut nodes: Vec<(Node, Ready)>, season: &str) -> 
     nodes[1]
         .0
         .expect(&format!("score {season} g5 cara 3"), "score=recorded")?;
-    for (node, _) in &mut nodes {
+    for (node, _) in nodes.iter_mut() {
         node.expect(
             &format!("top {season} 3"),
             r#"top=[["cara",13],["alice",12],["bob",10]]"#,
         )?;
     }
+    Ok(())
+}
+
+pub(super) fn tournament(mut nodes: Vec<(Node, Ready)>, season: &str) -> StoreResult<()> {
+    println!("Season {season}: publish two places using a versioned MongoDB document.");
+    nodes[0]
+        .0
+        .expect(&format!("set-board {season} 0 2"), "settings=1")?;
+    nodes[1].0.expect(
+        &format!("set-board {season} 0 3"),
+        "error=settings version conflict",
+    )?;
+
+    println!("Each terminal owns its viewing session. Follow the season on each node.");
+    let follow = format!("follow {season}");
+    let following = format!("following={season}");
+    nodes[0].0.expect(&follow, &following)?;
+    nodes[1]
+        .0
+        .expect("board", "error=follow a season on this node first")?;
+    for (node, _) in &mut nodes[1..] {
+        node.expect(&follow, &following)?;
+    }
+
+    println!("Qualifiers: commit official results, then read their shared projection.");
+    play_qualifiers(&mut nodes, season)?;
+    for (node, _) in &mut nodes {
+        node.expect(
+            "board",
+            r#"board=[["alice",12],["bob",10]] settings=1 view=queued"#,
+        )?;
+        node.expect("flush-views", "views flushed")?;
+    }
+    let writers: Vec<_> = nodes.iter().map(|(_, ready)| ready.peer).collect();
+    for writer in &writers {
+        nodes[1]
+            .0
+            .expect(&format!("views {writer}"), "committed views=1")?;
+    }
+
+    println!("Final: change the public board to one place, then stop the first result's host.");
+    let update = format!("set-board {season} 1 1");
+    nodes[1].0.send(&update)?;
+    nodes[2].0.send(&update)?;
+    let mut replies = [nodes[1].0.line()?, nodes[2].0.line()?];
+    replies.sort_unstable();
+    require(
+        replies == ["error=settings version conflict", "settings=2"],
+        || format!("expected exactly one settings update, got {replies:?}"),
+    )?;
+    nodes[2]
+        .0
+        .expect(&format!("settings {season}"), "settings=2 places=1")?;
+    play_final_after_failover(&mut nodes, season)?;
+    for (node, _) in &mut nodes {
+        node.expect("board", r#"board=[["cara",13]] settings=2 view=queued"#)?;
+        node.expect("flush-views", "views flushed")?;
+    }
+    for writer in writers {
+        let live = nodes.iter().any(|(_, ready)| ready.peer == writer);
+        nodes[0].0.expect(
+            &format!("views {writer}"),
+            if live {
+                "committed views=2"
+            } else {
+                "committed views=1"
+            },
+        )?;
+    }
+    quit_nodes(nodes)
+}
+
+fn quit_nodes(mut nodes: Vec<(Node, Ready)>) -> StoreResult<()> {
     for (node, _) in &mut nodes {
         node.quit()?;
     }
