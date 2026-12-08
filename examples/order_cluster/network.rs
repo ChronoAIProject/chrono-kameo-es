@@ -8,7 +8,7 @@ use libp2p::{
     swarm::{NetworkBehaviour, SwarmEvent},
     tcp, yamux, Multiaddr, PeerId, Swarm, SwarmBuilder,
 };
-use std::time::Duration;
+use std::{collections::HashSet, time::Duration};
 use tokio::task::JoinHandle;
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -19,11 +19,11 @@ struct Behaviour {
     identify: identify::Behaviour,
 }
 
-/// Start the Swarm and return after the listener and optional seed are ready.
+/// Start the Swarm and return after the listener and configured seeds are ready.
 /// The caller owns the task and must abort and await it at shutdown.
 pub async fn start(
     listen: Multiaddr,
-    seed: Option<Multiaddr>,
+    seeds: Vec<Multiaddr>,
 ) -> StoreResult<(PeerId, Multiaddr, JoinHandle<()>)> {
     let mut swarm = SwarmBuilder::with_new_identity()
         .with_tokio()
@@ -43,24 +43,20 @@ pub async fn start(
 
     let peer_id = *swarm.local_peer_id();
     let listener_id = swarm.listen_on(listen)?;
-    let seed_peer = match seed {
-        Some(mut address) => {
-            let Some(Protocol::P2p(peer)) = address.pop() else {
-                return Err("seed address must end in /p2p/<peer-id>".into());
-            };
-            if address.is_empty() || peer == peer_id {
-                return Err("seed must identify another peer at a listen address".into());
-            }
-            swarm.add_peer_address(peer, address.clone());
-            swarm.dial(address.with(Protocol::P2p(peer)))?;
-            Some(peer)
+    let mut pending = HashSet::new();
+    for mut address in seeds {
+        let Some(Protocol::P2p(peer)) = address.pop() else {
+            return Err("seed address must end in /p2p/<peer-id>".into());
+        };
+        if address.is_empty() || peer == peer_id || !pending.insert(peer) {
+            return Err("seed must identify a distinct peer at a listen address".into());
         }
-        None => None,
-    };
+        swarm.add_peer_address(peer, address.clone());
+        swarm.dial(address.with(Protocol::P2p(peer)))?;
+    }
 
     let listen_addr = tokio::time::timeout(STARTUP_TIMEOUT, async {
         let mut listen_addr: Option<Multiaddr> = None;
-        let mut seed_connected = seed_peer.is_none();
         while let Some(event) = swarm.next().await {
             learn_addresses(&mut swarm, &event);
             match event {
@@ -68,14 +64,14 @@ pub async fn start(
                     listener_id: id,
                     address,
                 } if id == listener_id => listen_addr = Some(address),
-                SwarmEvent::ConnectionEstablished { peer_id, .. } if Some(peer_id) == seed_peer => {
-                    seed_connected = true;
+                SwarmEvent::ConnectionEstablished { peer_id, .. } => {
+                    pending.remove(&peer_id);
                 }
                 SwarmEvent::OutgoingConnectionError {
                     peer_id: Some(peer),
                     error,
                     ..
-                } if Some(peer) == seed_peer => {
+                } if pending.contains(&peer) => {
                     return Err(format!("connecting to seed {peer} failed: {error}"));
                 }
                 SwarmEvent::ListenerClosed {
@@ -90,7 +86,7 @@ pub async fn start(
                 }
                 _ => {}
             }
-            if let (true, Some(address)) = (seed_connected, listen_addr.as_ref()) {
+            if let (true, Some(address)) = (pending.is_empty(), listen_addr.as_ref()) {
                 return Ok(address.clone());
             }
         }

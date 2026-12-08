@@ -1,4 +1,6 @@
-//! An explicit two-peer activation recipe using the shared MongoDB order journal.
+//! Run the three-peer activation and recovery demo against a shared MongoDB journal.
+#[path = "order_cluster/demo.rs"]
+mod demo;
 #[path = "support/order.rs"]
 mod model;
 #[path = "order_cluster/network.rs"]
@@ -252,26 +254,30 @@ async fn run(name: &str, peer: PeerId, database: Database) -> StoreResult<()> {
 #[tokio::main]
 async fn main() -> StoreResult<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    run_node(&args, std::env::var("MONGODB_URI")).await
+    let uri = std::env::var("MONGODB_URI").map_err(|error| format!("MONGODB_URI: {error}"))?;
+    if args.is_empty() {
+        demo::run(&uri)
+    } else {
+        run_node(&args, &uri).await
+    }
 }
 
-async fn run_node(
-    args: &[String],
-    mongo_uri: Result<String, std::env::VarError>,
-) -> StoreResult<()> {
-    let (name, listen, seed) = match args {
-        [name, listen] => (name, listen, None),
-        [name, listen, seed] => (name, listen, Some(seed.parse()?)),
-        _ => return Err("usage: order_cluster NODE LISTEN_MULTIADDR [SEED_MULTIADDR]".into()),
+async fn run_node(args: &[String], mongo_uri: &str) -> StoreResult<()> {
+    let [name, listen, seeds @ ..] = args else {
+        return Err("usage: order_cluster [NODE LISTEN_MULTIADDR [SEED_MULTIADDR ...]]".into());
     };
+    let seeds = seeds
+        .iter()
+        .map(|seed| seed.parse())
+        .collect::<Result<_, _>>()?;
     if !valid_name(name) {
         return Err("invalid node name".into());
     }
-    let client = Client::with_uri_str(mongo_uri?).await?;
+    let client = Client::with_uri_str(mongo_uri).await?;
     let database = client
         .default_database()
         .ok_or("include a database in MONGODB_URI")?;
-    let (peer, listen, swarm) = network::start(listen.parse()?, seed).await?;
+    let (peer, listen, swarm) = network::start(listen.parse()?, seeds).await?;
     let host = OrderHost::spawn(OrderHost {
         database: database.clone(),
         orders: HashMap::new(),
@@ -302,7 +308,7 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_activation_reuses_the_registered_actor() -> StoreResult<()> {
-        let (_, _, swarm) = network::start("/ip4/127.0.0.1/tcp/0".parse()?, None).await?;
+        let (_, _, swarm) = network::start("/ip4/127.0.0.1/tcp/0".parse()?, Vec::new()).await?;
         let database = Client::with_uri_str("mongodb://127.0.0.1:27017/")
             .await?
             .database("orders");
@@ -331,19 +337,22 @@ mod tests {
         let members = Members::from([
             ("east".into(), PeerId::random()),
             ("west".into(), PeerId::random()),
+            ("north".into(), PeerId::random()),
         ]);
         let restarted = Members::from([
             ("east".into(), PeerId::random()),
             ("west".into(), members["west"]),
+            ("north".into(), members["north"]),
         ]);
-        for id in ["42", "43"] {
+        for id in ["42", "44", "seed-1"] {
             assert_eq!(
                 owner(id, &members).unwrap().0,
                 owner(id, &restarted).unwrap().0
             );
         }
         assert_eq!(owner("44", &members).unwrap().0, "west");
-        assert_eq!(owner("42", &members).unwrap().0, "east");
+        assert_eq!(owner("42", &members).unwrap().0, "north");
+        assert_eq!(owner("seed-1", &members).unwrap().0, "east");
         assert_eq!(
             owner("42", &Members::from([("east".into(), members["east"])])),
             Some(("east", members["east"]))
