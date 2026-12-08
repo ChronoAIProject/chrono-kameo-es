@@ -1,5 +1,5 @@
 //! Launch three local peers and drive the node protocol available at the terminal.
-use super::{owner, Members};
+use super::{leaderboard, owner, Members};
 use chrono_kameo_es::StoreResult;
 use mongodb::bson::oid::ObjectId;
 use std::{
@@ -15,16 +15,26 @@ pub(super) const LISTEN: &str = "/ip4/127.0.0.1/tcp/0";
 const DEADLINE: Duration = Duration::from_secs(45);
 
 pub(super) fn run(uri: &str) -> StoreResult<()> {
-    let nodes = start_three(|name, seeds| {
+    let nodes = start_local(uri)?;
+    let id = format!("demo-{}", ObjectId::new());
+    ship_and_recover(nodes, &id)
+}
+
+pub(super) fn run_leaderboard(uri: &str) -> StoreResult<()> {
+    let nodes = start_local(uri)?;
+    let season = format!("demo-{}", ObjectId::new());
+    score_and_recover(nodes, &season)
+}
+
+fn start_local(uri: &str) -> StoreResult<Vec<(Node, Ready)>> {
+    start_three(|name, seeds| {
         let mut command = Command::new(env::current_exe()?);
         command
             .args([name, LISTEN])
             .args(seeds)
             .env("MONGODB_URI", uri);
         Ok(command)
-    })?;
-    let id = format!("demo-{}", ObjectId::new());
-    ship_and_recover(nodes, &id)
+    })
 }
 
 pub(super) fn start_three(
@@ -44,10 +54,9 @@ pub(super) fn start_three(
 
 pub(super) fn configure(nodes: &mut [(Node, Ready)]) -> StoreResult<Members> {
     let mut command = String::from("members");
-    let mut members = Members::new();
-    for (node, ready) in nodes.iter() {
-        command.push_str(&format!(" {}={}", node.name, ready.peer));
-        members.insert(node.name.clone(), ready.peer);
+    let members = member_list(nodes);
+    for (name, peer) in &members {
+        command.push_str(&format!(" {name}={peer}"));
     }
     for (node, _) in nodes {
         node.expect(&command, "members updated")?;
@@ -56,10 +65,7 @@ pub(super) fn configure(nodes: &mut [(Node, Ready)]) -> StoreResult<Members> {
 }
 
 pub(super) fn ship_and_recover(mut nodes: Vec<(Node, Ready)>, id: &str) -> StoreResult<()> {
-    let members = nodes
-        .iter()
-        .map(|(node, ready)| (node.name.clone(), ready.peer))
-        .collect();
+    let members = member_list(&nodes);
     let (host, _) = owner(id, &members).ok_or("missing order host")?;
     for (node, _) in &mut nodes {
         node.expect(&format!("owner {id}"), &format!("owner={host}"))?;
@@ -83,27 +89,10 @@ pub(super) fn ship_and_recover(mut nodes: Vec<(Node, Ready)>, id: &str) -> Store
             }),
         || format!("three entries expected one shipment on the same Actor at {host}: {replies:?}"),
     )?;
-    let owner_index = nodes
-        .iter()
-        .position(|(node, _)| node.name == host)
-        .ok_or("unknown order host")?;
-    let (mut stopped, _) = nodes.remove(owner_index);
-    stopped.crash()?;
-
+    crash_host(&mut nodes, host)?;
     let observer = &mut nodes[0].0;
     observer.expect(&format!("owner {id}"), &format!("owner={host}"))?;
-    let stale = observer.command(&format!("ship {id}"))?;
-    require(
-        stale == format!("error=selected node {host} is unavailable")
-            || [
-                "error=dial failure",
-                "error=connection closed",
-                "error=timeout",
-            ]
-            .iter()
-            .any(|prefix| stale.starts_with(prefix)),
-        || format!("command to stopped host {host} returned {stale:?}"),
-    )?;
+    expect_unavailable(observer, &format!("ship {id}"), host)?;
 
     let survivors = configure(&mut nodes)?;
     let (new_host, _) = owner(id, &survivors).ok_or("missing replacement host")?;
@@ -127,6 +116,101 @@ pub(super) fn ship_and_recover(mut nodes: Vec<(Node, Ready)>, id: &str) -> Store
         node.quit()?;
     }
     Ok(())
+}
+
+pub(super) fn score_and_recover(mut nodes: Vec<(Node, Ready)>, season: &str) -> StoreResult<()> {
+    let first = format!("score {season} g1 alice 7");
+    for (node, _) in &mut nodes {
+        node.send(&first)?;
+    }
+    let mut outcomes: Vec<_> = nodes
+        .iter()
+        .map(|(node, _)| node.line())
+        .collect::<StoreResult<_>>()?;
+    outcomes.sort_unstable();
+    require(
+        outcomes == ["score=duplicate", "score=duplicate", "score=recorded"],
+        || format!("expected one recorded result and two duplicates, received {outcomes:?}"),
+    )?;
+
+    for ((node, _), score) in nodes
+        .iter_mut()
+        .zip(["g2 alice 5", "g3 bob 10", "g4 cara 10"])
+    {
+        node.expect(&format!("score {season} {score}"), "score=recorded")?;
+    }
+    nodes[0].0.expect(
+        &format!("score {season} g1 alice 8"),
+        "error=conflicting result",
+    )?;
+    for (node, _) in &mut nodes {
+        node.expect(
+            &format!("top {season} 2"),
+            r#"top=[["alice",12],["bob",10]]"#,
+        )?;
+    }
+
+    let key = leaderboard::stream_name(season, "g1");
+    let members = member_list(&nodes);
+    let (host, _) = owner(&key, &members).ok_or("missing score host")?;
+    crash_host(&mut nodes, host)?;
+    expect_unavailable(&mut nodes[0].0, &first, host)?;
+    configure(&mut nodes)?;
+
+    for (node, _) in &mut nodes {
+        node.expect(&first, "score=duplicate")?;
+        node.expect(
+            &format!("top {season} 3"),
+            r#"top=[["alice",12],["bob",10],["cara",10]]"#,
+        )?;
+    }
+    nodes[0]
+        .0
+        .expect(&format!("rebuild {season}"), "rebuilt=4")?;
+    nodes[1]
+        .0
+        .expect(&format!("score {season} g5 cara 3"), "score=recorded")?;
+    for (node, _) in &mut nodes {
+        node.expect(
+            &format!("top {season} 3"),
+            r#"top=[["cara",13],["alice",12],["bob",10]]"#,
+        )?;
+    }
+    for (node, _) in &mut nodes {
+        node.quit()?;
+    }
+    Ok(())
+}
+
+fn member_list(nodes: &[(Node, Ready)]) -> Members {
+    nodes
+        .iter()
+        .map(|(node, ready)| (node.name.clone(), ready.peer))
+        .collect()
+}
+
+fn crash_host(nodes: &mut Vec<(Node, Ready)>, host: &str) -> StoreResult<()> {
+    let index = nodes
+        .iter()
+        .position(|(node, _)| node.name == host)
+        .ok_or_else(|| format!("unknown host {host}"))?;
+    let (mut stopped, _) = nodes.remove(index);
+    stopped.crash()
+}
+
+fn expect_unavailable(observer: &mut Node, command: &str, host: &str) -> StoreResult<()> {
+    let stale = observer.command(command)?;
+    require(
+        stale == format!("error=selected node {host} is unavailable")
+            || [
+                "error=dial failure",
+                "error=connection closed",
+                "error=timeout",
+            ]
+            .iter()
+            .any(|prefix| stale.starts_with(prefix)),
+        || format!("command to stopped host {host} returned {stale:?}"),
+    )
 }
 
 pub(super) fn require(condition: bool, message: impl FnOnce() -> String) -> StoreResult<()> {
