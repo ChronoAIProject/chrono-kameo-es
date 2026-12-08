@@ -59,6 +59,19 @@
       "evidence": [
         "https://github.com/ChronoAIProject/chrono-kameo-es/issues/47"
       ]
+    },
+    {
+      "id": "chrono-kameo-es/cluster-score-benchmark",
+      "title": "Measure scoring and hot leaderboard reads on three local peers",
+      "behavior": "A local operator runs concurrent requests through the live application using a dedicated MongoDB database and adjusts season size, request count and clients per peer.",
+      "acceptance": [
+        "Three independent peers use the normal scoring and ranking paths. Each distinct result must be recorded, repeated submissions of r0 must report duplicate, and every hot top-ten response and final full ranking must match independently computed totals.",
+        "A successful release-mode run reports each phase’s sample count, elapsed wall time, aggregate requests per second and pooled P50/P95/P99 request latency, with startup and a separate warm-up season excluded.",
+        "A reproducible comparison documents the hardware, storage, input, measurement boundary and observed limiting work. A small correctness workload runs in service CI."
+      ],
+      "evidence": [
+        "https://github.com/ChronoAIProject/chrono-kameo-es/issues/49"
+      ]
     }
   ],
   "deliveries": []

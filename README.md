@@ -33,6 +33,17 @@ cargo run --locked --example order_cluster -- tournament
 
 公开榜只需 MongoDB。这个演练的五条结果用来验证一致性。评估生产环境时，先看高峰期同一赛季、同一名额的重复查询占比、MongoDB 聚合耗时和接口 P95。如果热门榜单持续超过延迟目标，且观众能接受短时旧排名，再考虑 Redis 查询缓存。缓存键需要区分赛季和名额；过期时间由允许的陈旧时长决定。缓存未命中或 Redis 暂不可用时回源投影。正式计分、判重和结算仍以持久事件为准。Redis Streams 用作持久队列是另一个选择，它解决的是待写事件的恢复。[写入确认与故障边界](docs/storage-contracts.md#赛事公开榜)
 
+### 本机三节点压测
+
+在本机启动 MongoDB，指定一个专用演示数据库。下面的命令分别执行 1,200 笔新计分、300 次同一结果重投和 300 次同一赛季 Top 10 查询。每节点最多同时发出 4 个请求。
+
+```sh
+MONGODB_URI=mongodb://127.0.0.1:27017/score_bench \
+  cargo run --release --locked --example order_cluster -- bench 1200 300 4
+```
+
+最后一行 JSON 给出每阶段的吞吐量、P50/P95/P99 延迟（纳秒）和最终积分。默认生成独立赛季。固定赛季对照两版时，每轮使用新的专用数据库。[参数、测量方法与实测结果](docs/cluster-benchmarks.md)
+
 ## 三节点订单集群
 
 准备一个专用 MongoDB 演示数据库，运行以下命令。三个 Kameo 节点使用同一个数据库，分别监听本机回环地址上的动态端口。

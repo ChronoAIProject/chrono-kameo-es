@@ -65,6 +65,33 @@ async fn tournament_serves_one_public_board_across_three_nodes() -> StoreResult<
     .await
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires TEST_MONGODB_URI"]
+async fn benchmark_checks_concurrent_scores_duplicates_and_reads() -> StoreResult<()> {
+    use super::benchmark;
+    with_mongo(async |link| {
+        let nodes = demo::start_three(|name, seeds| child_command(name, link.uri(), seeds))?;
+        let load = benchmark::Load::parse(&["37".into(), "8".into(), "2".into()])?;
+        let report = serde_json::to_value(benchmark::measure(nodes, "bench-ci", load)?)?;
+        let phases = report["phases"]
+            .as_array()
+            .ok_or("missing benchmark phases")?;
+        assert_eq!(phases.len(), 3);
+        for (phase, (name, count)) in
+            phases
+                .iter()
+                .zip([("ingest", 37), ("duplicate", 8), ("top", 8)])
+        {
+            assert_eq!(phase["phase"], name);
+            assert_eq!(phase["samples"], count);
+            assert!(phase["wall_ns"].as_u64().unwrap() > 0);
+        }
+        assert_eq!(report["final_ranking"].as_array().unwrap().len(), 32);
+        Ok(())
+    })
+    .await
+}
+
 async fn with_mongo(exercise: impl AsyncFnOnce(&MongoLink) -> StoreResult<()>) -> StoreResult<()> {
     let uri = env::var("TEST_MONGODB_URI")?;
     let database = format!("test_order_cluster_{}", ObjectId::new());

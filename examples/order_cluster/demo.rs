@@ -30,7 +30,7 @@ pub(super) fn run_tournament(uri: &str) -> StoreResult<()> {
     tournament(start_local(uri)?, &format!("cup-{}", ObjectId::new()))
 }
 
-fn start_local(uri: &str) -> StoreResult<Vec<(Node, Ready)>> {
+pub(super) fn start_local(uri: &str) -> StoreResult<Vec<(Node, Ready)>> {
     start_three(|name, seeds| {
         let mut command = Command::new(env::current_exe()?);
         command
@@ -263,7 +263,7 @@ pub(super) fn tournament(mut nodes: Vec<(Node, Ready)>, season: &str) -> StoreRe
     quit_nodes(nodes)
 }
 
-fn quit_nodes(mut nodes: Vec<(Node, Ready)>) -> StoreResult<()> {
+pub(super) fn quit_nodes(mut nodes: Vec<(Node, Ready)>) -> StoreResult<()> {
     for (node, _) in &mut nodes {
         node.quit()?;
     }
@@ -410,6 +410,15 @@ impl Node {
                 return Ok(line);
             }
         }
+    }
+
+    /// A benchmark batch can take minutes. Its worker reports one completion
+    /// line or closes the pipe on exit. Keep individual samples off the console.
+    pub(super) fn batch_reply(&self) -> StoreResult<String> {
+        self.output
+            .recv()
+            .map_err(|error| format!("{}: waiting for batch: {error}", self.name))?
+            .map_err(Into::into)
     }
 
     pub(super) fn send(&mut self, input: &str) -> StoreResult<()> {
