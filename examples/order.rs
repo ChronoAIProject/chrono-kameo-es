@@ -22,6 +22,8 @@ use std::{collections::HashMap, num::NonZeroUsize, ops::Range, time::Duration};
 // In simple (binary) collation, this range contains exactly the order namespace.
 const ORDER_STREAMS: Range<&str> = "order/".."order0";
 
+#[path = "support/business_policy.rs"]
+mod business_policy;
 #[path = "order/instances.rs"]
 mod instances;
 #[path = "support/order.rs"]
@@ -124,7 +126,7 @@ async fn project_order(journal: &Journal, target: &MongoProjection, id: &str) ->
 }
 
 fn require_projected_revision(revision: i64) -> StoreResult<i64> {
-    if revision == 0 {
+    if !business_policy::has_projection(revision) {
         return Err("order has no committed events".into());
     }
     Ok(revision)
@@ -165,7 +167,8 @@ async fn reconcile(db: &Database, settings: &HashMap<String, String>) -> StoreRe
         let revision = project_order(&journal, &target, id)
             .await
             .map_err(|error| format!("reconciling order {id:?}: {error}"))?;
-        count += usize::from(revision > 0);
+        count = business_policy::count_projection(count, revision)
+            .ok_or("reconciled order count exhausted")?;
     }
     Ok(count)
 }

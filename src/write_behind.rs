@@ -1,5 +1,6 @@
 //! One bounded FIFO writer per stream owner.
 use crate::entity::{start_checkpoints, CheckpointPolicy, CheckpointProgress};
+use crate::recovery_policy::command_policy::{self, ConfirmedDelivery, DeliveryAction};
 use crate::{Aggregate, Journal, Record, StoreResult, Versioned};
 use std::num::NonZeroUsize;
 use tokio::sync::{mpsc, watch};
@@ -30,13 +31,11 @@ impl Writer {
         let (mut current, mut snapshot) = journal.restore::<A>().await?;
         // Preserve the head until this owner confirms a receipt. Recovery's
         // first read must also settle skipped receipts from earlier owners.
-        let mut prune_through = current.revision.saturating_sub(1);
         let mut pending = queue.receive_for_recovery().await?;
-        if let Some(first) = &pending {
-            // A reconstructed FIFO can begin before the journal head. Keep
-            // its first delivery and successors while their payloads are checked.
-            prune_through = prune_through.min(first.record.revision.saturating_sub(1).max(0));
-        }
+        let mut prune_through = command_policy::recovery_prune_limit(
+            current.revision,
+            pending.as_ref().map(|delivery| delivery.record.revision),
+        );
         let activity = start_checkpoints::<A>(
             journal.clone(),
             policy,
@@ -49,45 +48,53 @@ impl Writer {
         // Recover both sides of the append/ack crash boundary before admitting commands.
         while let Some(delivery) = pending {
             let r = &delivery.record;
-            if r.revision <= 0 {
-                return Err("invalid queued revision".into());
-            }
-            if r.revision <= current.revision {
-                if !journal.0.events.confirmed(r).await? {
-                    if snapshot < r.revision && r.revision < current.revision {
-                        // A concurrent checkpoint may now cover pruned history
-                        // that the snapshot loaded at startup did not cover.
-                        if let Some(newer) = journal.0.states.load().await? {
-                            snapshot = snapshot.max(newer.revision);
+            let confirmed = match command_policy::delivery_action(current.revision, r.revision) {
+                DeliveryAction::InvalidRevision => return Err("invalid queued revision".into()),
+                DeliveryAction::Gap => return Err("queued event revision gap".into()),
+                DeliveryAction::CheckConfirmation => {
+                    let Some(confirmed) = command_policy::confirm_delivery(
+                        &delivery,
+                        journal.0.events.confirmed(r).await?,
+                    ) else {
+                        if snapshot < r.revision && r.revision < current.revision {
+                            // A concurrent checkpoint may now cover pruned history
+                            // that the snapshot loaded at startup did not cover.
+                            if let Some(newer) = journal.0.states.load().await? {
+                                snapshot = snapshot.max(newer.revision);
+                            }
                         }
-                    }
-                    let covered = crate::recovery_policy::covered_history(
-                        r.revision,
-                        snapshot,
-                        current.revision,
-                    );
-                    if covered
-                        && journal
-                            .0
-                            .events
-                            .read(r.revision - 1, r.revision)
-                            .await?
-                            .is_empty()
-                        && queue.advance_pruned_history(&delivery).await?
-                    {
-                        pending = queue.receive().await?;
-                        continue;
-                    }
-                    return Err("redelivery does not match a confirmed event".into());
+                        let covered = crate::recovery_policy::covered_history(
+                            r.revision,
+                            snapshot,
+                            current.revision,
+                        );
+                        if covered
+                            && journal
+                                .0
+                                .events
+                                .read(r.revision - 1, r.revision)
+                                .await?
+                                .is_empty()
+                            && queue.advance_pruned_history(&delivery).await?
+                        {
+                            pending = queue.receive().await?;
+                            continue;
+                        }
+                        return Err("redelivery does not match a confirmed event".into());
+                    };
+                    confirmed
                 }
-            } else {
-                let event = serde_json::from_str(&r.payload)?;
-                current.state.apply(event)?;
-                append::<A>(&journal, current.revision, &delivery, policy, prune_through).await?;
-                current.revision = r.revision;
-            }
-            queue.acknowledge(&delivery).await?;
-            prune_through = r.revision;
+                DeliveryAction::Append => {
+                    let event = serde_json::from_str(&r.payload)?;
+                    current.state.apply(event)?;
+                    let confirmed =
+                        append::<A>(&journal, current.revision, &delivery, policy, prune_through)
+                            .await?;
+                    current.revision = r.revision;
+                    confirmed
+                }
+            };
+            prune_through = acknowledge(queue.as_ref(), confirmed).await?;
             activity.send_modify(|progress| {
                 progress.revision = current.revision;
                 progress.confirmed = Some(prune_through);
@@ -128,7 +135,9 @@ impl Writer {
         let mut reader = self.progress.clone();
         loop {
             match reader.borrow_and_update().clone() {
-                Ok(confirmed) if confirmed >= through => return Ok(()),
+                Ok(confirmed) if command_policy::flush_complete(confirmed, through) => {
+                    return Ok(())
+                }
                 Ok(_) => {}
                 Err(reason) => return Err(reason.into()),
             }
@@ -140,15 +149,27 @@ impl Writer {
     }
 }
 
-async fn append<A: Aggregate>(
+async fn acknowledge(
+    queue: &dyn WriteQueue,
+    confirmed: ConfirmedDelivery<&Delivery>,
+) -> StoreResult<i64> {
+    let result = queue
+        .acknowledge(command_policy::delivery_for_ack(&confirmed))
+        .await;
+    Ok(command_policy::finish_ack(confirmed, result)?
+        .record
+        .revision)
+}
+
+async fn append<'a, A: Aggregate>(
     journal: &Journal,
     expected: i64,
-    delivery: &Delivery,
+    delivery: &'a Delivery,
     policy: CheckpointPolicy,
     confirmed: i64,
-) -> StoreResult<()> {
+) -> StoreResult<ConfirmedDelivery<&'a Delivery>> {
     let record = &delivery.record;
-    if expected.checked_add(1) != Some(record.revision) {
+    if command_policy::next_revision(expected) != Some(record.revision) {
         return Err("queued event revision gap".into());
     }
     let append = || journal.0.events.append(expected, &record.payload);
@@ -159,14 +180,16 @@ async fn append<A: Aggregate>(
             };
             // Keep room for one new entry. The fixed endpoint cannot move
             // with new writes, and a lower configured cap can require several batches.
-            let through = confirmed.min(expected - i64::from(full.max_entries) + 1);
-            if !policy.prune || through <= 0 {
+            let Some(through) =
+                command_policy::capacity_cleanup_limit(expected, full.max_entries, confirmed)
+                    .filter(|_| policy.prune)
+            else {
                 return Err(err);
-            }
-            let (saved, mut more) = journal
+            };
+            let (checkpoint, mut more) = journal
                 .checkpoint_through::<A>(policy, Some(through))
                 .await?;
-            let through = through.min(saved);
+            let through = command_policy::prune_through(&checkpoint);
             let mut previous_first = 0;
             while more {
                 let page = journal.0.events.read(0, through).await?;
@@ -176,19 +199,15 @@ async fn append<A: Aggregate>(
                 }
                 previous_first = first.revision;
                 more = journal
-                    .0
-                    .events
-                    .prune_batch(through, policy.prune_batch)
+                    .prune_checkpoint(&checkpoint, policy.prune_batch)
                     .await?;
             }
             append().await?
         }
         Ok(applied) => applied,
     };
-    if !appended {
-        return Err("write-behind stream has a competing writer".into());
-    }
-    Ok(())
+    command_policy::confirm_delivery(delivery, appended)
+        .ok_or_else(|| "write-behind stream has a competing writer".into())
 }
 
 async fn run<A: Aggregate + Send + Sync>(
@@ -206,7 +225,7 @@ async fn run<A: Aggregate + Send + Sync>(
                 .receive()
                 .await?
                 .ok_or("accepted queue record missing")?;
-            append::<A>(
+            let confirmed = append::<A>(
                 &journal,
                 progress.revision,
                 &delivery,
@@ -214,8 +233,7 @@ async fn run<A: Aggregate + Send + Sync>(
                 progress.confirmed.unwrap_or(0),
             )
             .await?;
-            queue.acknowledge(&delivery).await?;
-            Ok(delivery.record.revision)
+            acknowledge(queue.as_ref(), confirmed).await
         }
         .await;
         match result {
@@ -237,21 +255,21 @@ async fn run<A: Aggregate + Send + Sync>(
 /// A failing user fold may already have mutated some state. Poison the instance
 /// in that case and require a fresh open before processing another command.
 pub(crate) struct Local<A> {
-    current: Versioned<A>,
-    poisoned: bool,
+    current: Option<Versioned<A>>,
 }
 impl<A: Aggregate> Local<A> {
     pub(crate) fn new(current: Versioned<A>) -> Self {
         Self {
-            current,
-            poisoned: false,
+            current: Some(current),
         }
     }
+    fn current(&self) -> StoreResult<&Versioned<A>> {
+        self.current
+            .as_ref()
+            .ok_or_else(|| "local state requires reopening".into())
+    }
     pub(crate) fn revision(&self) -> StoreResult<i64> {
-        if self.poisoned {
-            return Err("local state requires reopening".into());
-        }
-        Ok(self.current.revision)
+        Ok(self.current()?.revision)
     }
     pub(crate) async fn execute<E>(
         &mut self,
@@ -259,19 +277,14 @@ impl<A: Aggregate> Local<A> {
         decide: impl Fn(&A) -> Result<A::Event, E>,
     ) -> Result<i64, crate::CommandError<E>> {
         use crate::CommandError::{Rejected, Unavailable};
-        if self.poisoned {
-            return Err(Unavailable("local state requires reopening".into()));
-        }
-        let revision = self
-            .current
-            .revision
-            .checked_add(1)
+        let current = self.current().map_err(Unavailable)?;
+        let revision = command_policy::next_revision(current.revision)
             .ok_or_else(|| Unavailable("stream exhausted".into()))?;
         let slot = match writer {
             Some(writer) => Some((writer, writer.reserve().map_err(Unavailable)?)),
             None => None,
         };
-        let event = decide(&self.current.state).map_err(Rejected)?;
+        let event = decide(&current.state).map_err(Rejected)?;
         let pending = match slot {
             Some((writer, permit)) => {
                 let payload = serde_json::to_string(&event).map_err(|e| Unavailable(e.into()))?;
@@ -283,19 +296,14 @@ impl<A: Aggregate> Local<A> {
             }
             None => None,
         };
-        if let Err(error) = self.current.state.apply(event) {
-            self.poisoned = true;
-            return Err(Unavailable(error));
-        }
+        let mut staged = command_policy::stage_local(&mut self.current, revision)
+            .ok_or_else(|| Unavailable("local state requires reopening".into()))?;
+        staged.state.apply(event).map_err(Unavailable)?;
         if let Some((queue, permit, record)) = pending {
-            // Cancellation or an ambiguous enqueue requires restoring the queue
-            // before another decision can observe this speculative state.
-            self.poisoned = true;
             queue.enqueue(record).await.map_err(Unavailable)?;
             permit.send(());
-            self.poisoned = false;
         }
-        self.current.revision = revision;
+        self.current = Some(staged);
         Ok(revision)
     }
 }

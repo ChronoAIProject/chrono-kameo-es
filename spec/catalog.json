@@ -87,6 +87,19 @@
       "evidence": [
         "https://github.com/ChronoAIProject/chrono-kameo-es/issues/59"
       ]
+    },
+    {
+      "id": "chrono-kameo-es/business-verification",
+      "title": "Verify the business decisions executed by the library and examples",
+      "behavior": "Maintainers run Verus on production decision functions used by command, recovery, storage, queue, projection, order and three-peer application paths. Service contracts exercise the surrounding I/O.",
+      "acceptance": [
+        "The registered Verus operation checks the implementations used by the library and both examples with the pinned toolchain, no cheating and explicit verification boundaries.",
+        "Document the property, production entry, proof scope and service or runtime assumptions for each business requirement.",
+        "The pull request and main checks run the registered proof and the four-service contracts for changes to the verified business code."
+      ],
+      "evidence": [
+        "https://github.com/ChronoAIProject/chrono-kameo-es/issues/65"
+      ]
     }
   ],
   "deliveries": []

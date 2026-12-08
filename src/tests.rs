@@ -324,6 +324,19 @@ async fn restore_recovers_an_empty_page_only_if_a_snapshot_covers_it() {
 }
 
 #[tokio::test]
+async fn negative_snapshot_cannot_seed_replay_or_be_republished() {
+    use RecoveryCall::{Head, Load};
+    let mut log = recovery_log(0);
+    log.snapshot = Some(counter_snapshot(i64::MIN));
+    let (store, journal) = log.journal();
+    let Err(error) = journal.restore::<Counter>().await else {
+        panic!("restored a negative revision");
+    };
+    assert_eq!(error.to_string(), "invalid snapshot revision");
+    assert_eq!(store.lock().unwrap().calls, [Load, Head]);
+}
+
+#[tokio::test]
 async fn restore_checks_head_and_payload_errors_before_reloading() {
     use RecoveryCall::{Head, Load, Read};
     let mut log = recovery_log(2);

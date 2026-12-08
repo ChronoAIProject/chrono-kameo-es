@@ -163,10 +163,9 @@ impl WriteQueue for KafkaQueue {
         let (low, high) =
             tokio::task::spawn_blocking(move || read.fetch_watermarks(&topic, partition, TIMEOUT))
                 .await??;
-        if cursor.offset < low || cursor.offset > high {
-            return Err("Kafka queue offset outside retained history".into());
-        }
-        if cursor.offset == high {
+        let available = storage_policy::kafka_available(low, high, cursor.offset)
+            .ok_or("Kafka queue offset outside retained history")?;
+        if !available {
             return Ok(None);
         }
         let message = tokio::time::timeout(TIMEOUT, self.consumer.recv()).await??;
@@ -187,9 +186,7 @@ impl WriteQueue for KafkaQueue {
         if cursor.pending.as_ref() != Some(delivery) {
             return Err("Kafka queue acknowledgement mismatch".into());
         }
-        let next = cursor
-            .offset
-            .checked_add(1)
+        let next = crate::recovery_policy::command_policy::next_revision(cursor.offset)
             .ok_or("Kafka offset exhausted")?;
         let mut list = TopicPartitionList::new();
         list.add_partition_offset(&self.topic, self.partition, Offset::Offset(next))?;

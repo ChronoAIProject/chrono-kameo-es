@@ -87,8 +87,9 @@ pub trait EventStore: Send + Sync {
         };
         // Revisions are strictly increasing, even when another owner prunes
         // part of this prefix between the read and the delete.
-        let end = first.revision.saturating_add(limit.get() as i64 - 1);
-        let more = self.prune(end.min(through)).await?;
+        let end = recovery_policy::storage_policy::batch_end(first.revision, through, limit.get())
+            .ok_or("event store returned a prune boundary outside the requested range")?;
+        let more = self.prune(end).await?;
         Ok(more || end < through)
     }
 }

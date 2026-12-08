@@ -1,5 +1,8 @@
 //! The public board shares season settings, while each terminal owns its viewing session.
-use super::{collection, leaderboard, valid_name};
+use super::{
+    board_policy::{self, SettingsWrite},
+    collection, leaderboard, valid_name,
+};
 use chrono_kameo_es::{Aggregate, Entity, Journal, StoreResult};
 use libp2p::PeerId;
 use mongodb::{bson::doc, Database};
@@ -18,28 +21,27 @@ pub(super) async fn set_board(
         return Err("invalid season or revision".into());
     }
     leaderboard::check_limit(places)?;
-    let next = expected
-        .checked_add(1)
-        .ok_or("settings revision exhausted")?;
+    let plan = board_policy::settings_write(expected).ok_or("settings revision exhausted")?;
     let boards = collection(db, SETTINGS);
-    let fields = doc! {"places": i64::from(places), "revision": next};
-    let updated = if expected == 0 {
-        // Concurrent creators query the same unique _id. Only its creator changes the settings.
-        boards
-            .update_one(doc! {"_id":season}, doc! {"$setOnInsert":fields})
-            .upsert(true)
-            .await?
-            .upserted_id
-            .is_some()
-    } else {
-        boards
-            .update_one(
-                doc! {"_id":season,"revision":expected},
-                doc! {"$set":fields},
-            )
-            .await?
-            .matched_count
-            == 1
+    let fields = |revision| doc! {"places": i64::from(places), "revision": revision};
+    let (next, updated) = match plan {
+        // Only the creator updates settings when the expected revision is zero.
+        SettingsWrite::Create(next) => {
+            let result = boards
+                .update_one(doc! {"_id":season}, doc! {"$setOnInsert":fields(next)})
+                .upsert(true)
+                .await?;
+            (next, result.upserted_id.is_some())
+        }
+        SettingsWrite::Update(next) => {
+            let result = boards
+                .update_one(
+                    doc! {"_id":season,"revision":expected},
+                    doc! {"$set":fields(next)},
+                )
+                .await?;
+            (next, result.matched_count == 1)
+        }
     };
     if !updated {
         return Err("settings version conflict".into());
@@ -70,7 +72,7 @@ impl Aggregate for Views {
     type Event = ViewEvent;
 
     fn apply(&mut self, ViewEvent::Viewed: ViewEvent) -> StoreResult<()> {
-        self.0 = self.0.checked_add(1).ok_or("view count exhausted")?;
+        self.0 = board_policy::viewed(self.0).ok_or("view count exhausted")?;
         Ok(())
     }
 }
@@ -99,18 +101,14 @@ impl Viewer {
     }
 
     pub(super) fn follow(&mut self, season: &str) -> StoreResult<()> {
-        if !valid_name(season) {
+        if !board_policy::follow(&mut self.season, season) {
             return Err("invalid season".into());
         }
-        self.season = Some(season.to_owned());
         Ok(())
     }
 
     pub(super) async fn board(&mut self, db: &Database) -> StoreResult<()> {
-        let season = self
-            .season
-            .as_deref()
-            .ok_or("follow a season on this node first")?;
+        let season = board_policy::followed_season(&self.season)?;
         let (revision, places) = settings(db, season).await?;
         let rows = leaderboard::top(db, season, places).await?;
         let rows = serde_json::to_string(&rows)?;

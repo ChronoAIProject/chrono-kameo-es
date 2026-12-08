@@ -411,6 +411,34 @@
       }
     },
     {
+      "path": "business_verification.rs",
+      "owner": "kameo",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:kameo-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "business_verification.rs",
+            "operation": "verify.business"
+          }
+        ]
+      }
+    },
+    {
+      "path": "docs/business-verification.md",
+      "owner": "host",
+      "surface": "documentation",
+      "cost": "unmeasured",
+      "edges": []
+    },
+    {
       "path": "docs/cluster-benchmarks.md",
       "owner": "host",
       "surface": "documentation",
@@ -468,18 +496,6 @@
       ]
     },
     {
-      "path": "examples/order_cluster/demo.rs",
-      "owner": "kameo",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "test-execution",
-          "to": "test:kameo-tests"
-        }
-      ]
-    },
-    {
       "path": "examples/order_cluster/bench_worker.rs",
       "owner": "kameo",
       "surface": "product",
@@ -504,7 +520,40 @@
       ]
     },
     {
+      "path": "examples/order_cluster/board_policy.rs",
+      "owner": "kameo",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:kameo-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "business_verification.rs",
+            "operation": "verify.business"
+          }
+        ]
+      }
+    },
+    {
       "path": "examples/order_cluster/broadcast.rs",
+      "owner": "kameo",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:kameo-tests"
+        }
+      ]
+    },
+    {
+      "path": "examples/order_cluster/demo.rs",
       "owner": "kameo",
       "surface": "product",
       "cost": "unmeasured",
@@ -528,6 +577,27 @@
       ]
     },
     {
+      "path": "examples/order_cluster/lease_policy.rs",
+      "owner": "kameo",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:kameo-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "business_verification.rs",
+            "operation": "verify.business"
+          }
+        ]
+      }
+    },
+    {
       "path": "examples/order_cluster/live_demo.rs",
       "owner": "kameo",
       "surface": "product",
@@ -538,6 +608,27 @@
           "to": "test:kameo-tests"
         }
       ]
+    },
+    {
+      "path": "examples/order_cluster/live_policy.rs",
+      "owner": "kameo",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:kameo-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "business_verification.rs",
+            "operation": "verify.business"
+          }
+        ]
+      }
     },
     {
       "path": "examples/order_cluster/network.rs",
@@ -562,6 +653,27 @@
           "to": "test:kameo-tests"
         }
       ]
+    },
+    {
+      "path": "examples/order_cluster/ranking_policy.rs",
+      "owner": "kameo",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:kameo-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "business_verification.rs",
+            "operation": "verify.business"
+          }
+        ]
+      }
     },
     {
       "path": "examples/order_cluster/realtime.rs",
@@ -612,6 +724,27 @@
       ]
     },
     {
+      "path": "examples/support/business_policy.rs",
+      "owner": "kameo",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:kameo-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "business_verification.rs",
+            "operation": "verify.business"
+          }
+        ]
+      }
+    },
+    {
       "path": "examples/support/order.rs",
       "owner": "kameo",
       "surface": "product",
@@ -621,7 +754,16 @@
           "kind": "test-execution",
           "to": "test:kameo-tests"
         }
-      ]
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "business_verification.rs",
+            "operation": "verify.business"
+          }
+        ]
+      }
     },
     {
       "path": "rust-toolchain.toml",
@@ -644,6 +786,27 @@
       "verification": {
         "role": "data",
         "roots": []
+      }
+    },
+    {
+      "path": "src/command_policy.rs",
+      "owner": "kameo",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:kameo-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "business_verification.rs",
+            "operation": "verify.business"
+          }
+        ]
       }
     },
     {
@@ -793,8 +956,8 @@
         "role": "program",
         "roots": [
           {
-            "path": "src/recovery_policy.rs",
-            "operation": "verify.recovery-policy"
+            "path": "business_verification.rs",
+            "operation": "verify.business"
           }
         ]
       }
@@ -810,6 +973,27 @@
           "to": "test:kameo-tests"
         }
       ]
+    },
+    {
+      "path": "src/storage_policy.rs",
+      "owner": "kameo",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:kameo-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "business_verification.rs",
+            "operation": "verify.business"
+          }
+        ]
+      }
     },
     {
       "path": "src/tests.rs",
@@ -847,8 +1031,8 @@
     },
     "test:kameo-tests": {
       "operations": [
-        "prepare.storage-proof",
-        "verify.recovery-policy",
+        "prepare.business-proof",
+        "verify.business",
         "test.kameo"
       ],
       "timeout_seconds": 600,

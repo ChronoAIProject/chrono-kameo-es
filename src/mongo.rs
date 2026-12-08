@@ -1,4 +1,5 @@
 use super::*;
+use crate::recovery_policy::{command_policy::next_revision, storage_policy};
 use mongodb::{
     bson::{self, doc, Document},
     options::{
@@ -69,8 +70,9 @@ impl StateStore for MongoStateStore {
 
     async fn save(&self, snapshot: &Record) -> StoreResult<()> {
         let document = bson::serialize_to_document(snapshot)?;
+        let newer = revision_update_condition(snapshot.revision, "$revision".into());
         let update = doc! {"$replaceWith":{"$cond":[
-            {"$lt":["$revision",snapshot.revision]},
+            newer,
             {"$mergeObjects":["$$ROOT",{"$literal":document}]},"$$ROOT"
         ]}};
         let result = self
@@ -81,6 +83,14 @@ impl StateStore for MongoStateStore {
             return Err("missing snapshot binding".into());
         }
         Ok(())
+    }
+}
+
+/// MongoDB evaluates this guard against the stored value inside the atomic update.
+pub(super) fn revision_update_condition(incoming: i64, stored: bson::Bson) -> bson::Bson {
+    match storage_policy::newest_replaceable_revision(incoming) {
+        Some(bound) => doc! {"$lte": [stored, bound]}.into(),
+        None => false.into(),
     }
 }
 
@@ -218,7 +228,7 @@ impl MongoEventStore {
         self.logs
             .update_one(
                 self.head_id(),
-                doc! {"$max": {"prunedThrough": through.min(last)}},
+                doc! {"$max": {"prunedThrough": storage_policy::prune_through(through, last)}},
             )
             .await?;
         if last <= through {
@@ -263,7 +273,10 @@ impl EventStore for MongoEventStore {
 
     async fn append(&self, expected: i64, payload: &str) -> StoreResult<bool> {
         self.validate_payload(payload)?;
-        let revision = expected.checked_add(1).ok_or("stream exhausted")?;
+        if expected < 0 {
+            return Ok(false);
+        }
+        let revision = next_revision(expected).ok_or("stream exhausted")?;
         let entry = event(revision, payload);
         let mut head = self.head_id();
         head.insert("revision", expected);
@@ -283,7 +296,8 @@ impl EventStore for MongoEventStore {
         }
 
         // BSON adds the event document, a one-byte type and the NUL-terminated array key.
-        let entry_bytes = (*EVENT_OVERHEAD + payload.len()) as i64;
+        let room = storage_policy::page_room(BSON_DOCUMENT_LIMIT, *EVENT_OVERHEAD, payload.len())
+            .ok_or("MongoDB event cannot fit in a page")? as i64;
         let mut fits = head.clone();
         fits.insert("sealed", false);
         fits.insert(
@@ -293,10 +307,9 @@ impl EventStore for MongoEventStore {
                 {"$lte": [
                     {"$add": [
                         {"$bsonSize": "$$ROOT"},
-                        entry_bytes + 2,
                         {"$strLenBytes": {"$toString": {"$size": "$events"}}}
                     ]},
-                    BSON_DOCUMENT_LIMIT as i64
+                    room
                 ]}
             ]},
         );
@@ -353,11 +366,14 @@ impl EventStore for MongoEventStore {
         else {
             return Ok(Vec::new());
         };
-        let after = after.max(head.get_i64("prunedThrough").unwrap_or(0));
+        let watermark = head.get_i64("prunedThrough").unwrap_or(0);
+        let in_range = |event: &Record| {
+            storage_policy::visible_revision(after, through, watermark, event.revision)
+        };
+        let after = after.max(watermark);
         if after >= through {
             return Ok(Vec::new());
         }
-        let in_range = |e: &Record| e.revision > after && e.revision <= through;
         if head.contains_key("events") {
             return Ok(Self::entries(head)?.into_iter().filter(in_range).collect());
         }
@@ -414,7 +430,7 @@ impl EventStore for MongoEventStore {
                 return Ok(false);
             };
             let revision = head.get_i64("revision")?;
-            let through = through.min(revision);
+            let through = storage_policy::prune_through(through, revision);
             if through == 0 {
                 return Ok(false);
             }

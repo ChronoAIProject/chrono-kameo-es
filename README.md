@@ -142,7 +142,7 @@ Kafka 的消费组位点保留期也应覆盖最长停机时间。位点过期�
 在业务项目中运行以下命令安装 Git 发行版。Cargo.lock 固定实际采用的提交。
 
 ```sh
-cargo add chrono-kameo-es --git https://github.com/ChronoAIProject/chrono-kameo-es --tag v0.5.0
+cargo add chrono-kameo-es --git https://github.com/ChronoAIProject/chrono-kameo-es --tag v0.5.1
 ```
 
 ```rust,ignore
@@ -310,6 +310,6 @@ cargo build --locked --all-features --example order
 TEST_ORDER_EXE="$PWD/target/debug/examples/order" cargo test --all-features --locked -- --include-ignored
 ```
 
-[CI 服务配置](.github/workflows/library.yml) · [仓库工具说明](.chrono-harness/USAGE.md)
+[CI 服务配置](.github/workflows/library.yml) · [仓库工具说明](.chrono-harness/USAGE.md) · [逐项业务证明、外部前提与验收](docs/business-verification.md)
 
 验证 Redis 确认条件恢复时，使用两个独立的临时 Redis 实例，均开启 AOF，并用回环地址设置 `TEST_REDIS_URL` 和 `TEST_REDIS_REPLICA_URL`。主实例起初没有副本。设置 `TEST_MONGODB_URI` 后单独运行 `cargo test --locked redis_unconfirmed_tail_cannot_advance_snapshot -- --ignored --nocapture`。测试先验证事件追加确认不足，再通过 `REPLICAOF` 接入副本并验证恢复。随后断开复制，验证实时写者的 XDEL 可见但未确认时，打开仍有积压的队列会失败，独立清理会保留日志头。测试还模拟旧版连续中断后主实例显示队列为空，验证新写者仍无法打开，随后提升副本并核对全部重投载荷、新命令和空闲清理。

@@ -1,5 +1,5 @@
 //! A FIFO for a single owned event stream. Queue selection is independent of event storage.
-use crate::{Record, StoreResult};
+use crate::{recovery_policy::storage_policy, Record, StoreResult};
 use async_trait::async_trait;
 use std::{
     collections::{HashMap, VecDeque},
@@ -114,10 +114,9 @@ impl MemoryQueue {
 impl WriteQueue for MemoryQueue {
     async fn enqueue(&self, record: Record) -> StoreResult<()> {
         let mut records = self.records.lock().unwrap();
-        if records.len() == self.capacity.get() {
+        if !storage_policy::enqueue(&mut records, self.capacity.get(), record) {
             return Err("memory queue full".into());
         }
-        records.push_back(record);
         Ok(())
     }
     async fn receive(&self) -> StoreResult<Option<Delivery>> {
@@ -134,12 +133,11 @@ impl WriteQueue for MemoryQueue {
     }
     async fn acknowledge(&self, delivery: &Delivery) -> StoreResult<()> {
         let mut fifo = self.records.lock().unwrap();
-        if fifo.front() != Some(&delivery.record)
-            || delivery.receipt != delivery.record.revision.to_string()
-        {
+        let record_matches = fifo.front() == Some(&delivery.record);
+        let receipt_matches = delivery.receipt == delivery.record.revision.to_string();
+        if !storage_policy::acknowledge_front(&mut fifo, record_matches, receipt_matches) {
             return Err("memory queue acknowledgement mismatch".into());
         }
-        fifo.pop_front();
         Ok(())
     }
 }

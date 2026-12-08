@@ -1,4 +1,5 @@
 use super::*;
+use crate::recovery_policy::{command_policy::next_revision, storage_policy};
 use ::redis::{
     aio::ConnectionManager,
     streams::{StreamId, StreamRangeReply},
@@ -7,6 +8,7 @@ use ::redis::{
 use std::{
     fmt,
     num::{NonZeroU32, NonZeroUsize},
+    sync::LazyLock,
     time::Duration,
 };
 use tokio::sync::OnceCell;
@@ -21,13 +23,26 @@ if redis.call('EXISTS', KEYS[1]) == 1 then
     end
 end
 "#;
-const APPEND: &str = r#"
-if last ~= ARGV[1] then return 0 end
-local limit = tonumber(ARGV[4])
-if limit > 0 and redis.call('XLEN', KEYS[1]) >= limit then return -1 end
-redis.call('XADD', KEYS[1], ARGV[2], 'payload', ARGV[3])
-return 1
-"#;
+static APPEND: LazyLock<String> = LazyLock::new(|| {
+    use storage_policy::RedisAppend;
+    let effect = |matches, full| match storage_policy::redis_append(matches, full) {
+        RedisAppend::Conflict => "return 0",
+        RedisAppend::Full => "return -1",
+        RedisAppend::Insert => "redis.call('XADD', KEYS[1], ARGV[2], 'payload', ARGV[3]); return 1",
+    };
+    // The head comparison precedes XLEN, so a stale writer observes a conflict
+    // even when the stream is full. Only the Insert leaf issues XADD.
+    let conflict = effect(false, false);
+    let full = effect(true, true);
+    let available = effect(true, false);
+    format!(
+        "{HEAD}
+if last ~= ARGV[1] then {conflict} end
+local bound = tonumber(ARGV[4])
+if bound >= 0 and redis.call('XLEN', KEYS[1]) > bound then {full} end
+{available}"
+    )
+});
 
 /// The expected revision matched, but this stream already holds its configured
 /// maximum number of events. The append did not change the stream.
@@ -110,18 +125,21 @@ impl EventStore for RedisEventStore {
         revision(&id)
     }
     async fn append(&self, expected: i64, payload: &str) -> StoreResult<bool> {
-        let next = expected.checked_add(1).ok_or("stream exhausted")?;
+        if expected < 0 {
+            return Ok(false);
+        }
+        let next = next_revision(expected).ok_or("stream exhausted")?;
         let max_entries = self.max_entries.map_or(0, NonZeroU32::get);
         // WAITAOF acknowledges writes on this pipeline's physical connection.
         let (status, (local, replicas)): (i64, (u32, u32)) = ::redis::pipe()
             .cmd("EVAL")
-            .arg(format!("{HEAD}{APPEND}"))
+            .arg(APPEND.as_str())
             .arg(1)
             .arg(&self.key)
             .arg(format!("{expected}-0"))
             .arg(format!("{next}-0"))
             .arg(payload)
-            .arg(max_entries)
+            .arg(storage_policy::redis_last_admissible_len(max_entries).map_or(-1, i64::from))
             .cmd("WAITAOF")
             .arg(1)
             .arg(self.replicas)
@@ -131,7 +149,7 @@ impl EventStore for RedisEventStore {
         match status {
             -1 => Err(RedisStreamFull { max_entries }.into()),
             0 => Ok(false),
-            1 if local == 1 && replicas >= self.replicas => Ok(true),
+            1 if storage_policy::aof_durable(local, replicas, self.replicas) => Ok(true),
             1 => Err("Redis AOF acknowledgement unavailable".into()),
             _ => Err("invalid Redis event append response".into()),
         }
@@ -169,7 +187,7 @@ return 1"#;
             .arg(3000)
             .query_async(&mut self.connection().await?)
             .await?;
-        if same && (local != 1 || replicas < self.replicas) {
+        if same && !storage_policy::aof_durable(local, replicas, self.replicas) {
             return Err("Redis event confirmation unavailable".into());
         }
         Ok(same)
@@ -205,8 +223,8 @@ return 1"#;
             return Ok(false);
         };
         let first_revision = revision(&first.id)?;
-        let span = i64::try_from(limit.get() - 1).unwrap_or(i64::MAX);
-        let boundary = first_revision.saturating_add(span);
+        let boundary = storage_policy::batch_end(first_revision, through, limit.get())
+            .ok_or("Redis returned an event outside the requested prune range")?;
         let more = revision(&last.id)? > boundary;
         let last = if !more {
             stream_record(last)?

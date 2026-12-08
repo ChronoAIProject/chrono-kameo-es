@@ -31,7 +31,7 @@ impl RedisQueue {
             .arg(3000)
             .query_async(&mut self.conn.clone())
             .await?;
-        if local != 1 || replicas < self.replicas {
+        if !storage_policy::aof_durable(local, replicas, self.replicas) {
             return Err("Redis queue AOF acknowledgement unavailable".into());
         }
         Ok(reply)
@@ -93,12 +93,30 @@ impl WriteQueue for RedisQueue {
         delivery(page)
     }
     async fn acknowledge(&self, delivery: &Delivery) -> StoreResult<()> {
+        // Compare the decoded record so previously written JSON encodings are
+        // treated the same as the producer's current encoding. A Redis stream
+        // entry is immutable. Recheck the ID atomically before deleting it.
+        let Some(front) = self.receive().await? else {
+            return Err("Redis queue receipt missing".into());
+        };
+        if !storage_policy::receipt_matches_front(
+            front.record == delivery.record,
+            front.receipt == delivery.receipt,
+        ) {
+            return Err("Redis queue acknowledgement mismatch".into());
+        }
+        let delete_front = r#"
+local front = redis.call('XRANGE',KEYS[1],'-','+','COUNT',1)
+if #front == 0 or front[1][1] ~= ARGV[1] then return 0 end
+return redis.call('XDEL',KEYS[1],ARGV[1])"#;
         if self
             .persist::<u64>(
                 ::redis::pipe()
-                    .cmd("XDEL")
+                    .cmd("EVAL")
+                    .arg(delete_front)
+                    .arg(1)
                     .arg(&self.key)
-                    .arg(&delivery.receipt),
+                    .arg(&front.receipt),
             )
             .await?
             != 1
