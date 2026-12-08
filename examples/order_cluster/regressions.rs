@@ -36,6 +36,26 @@ async fn cluster_faults() -> StoreResult<()> {
         return result;
     }
 
+    with_mongo(exercise).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires TEST_MONGODB_URI"]
+async fn leaderboard_survives_score_host_exit() -> StoreResult<()> {
+    with_mongo(async |link| {
+        let mut nodes = demo::start_three(|name, seeds| child_command(name, link.uri(), seeds))?;
+        // Exceed libp2p's default 10 s idle interval, as a human at the terminal can.
+        // West's first request must still reach east without another call warming the route.
+        tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+        nodes[1]
+            .0
+            .expect("score idle-check g2 alice 7", "score=recorded")?;
+        demo::score_and_recover(nodes, "playoffs")
+    })
+    .await
+}
+
+async fn with_mongo(exercise: impl AsyncFnOnce(&MongoLink) -> StoreResult<()>) -> StoreResult<()> {
     let uri = env::var("TEST_MONGODB_URI")?;
     let database = format!("test_order_cluster_{}", ObjectId::new());
     let client = Client::with_uri_str(&uri).await?;
