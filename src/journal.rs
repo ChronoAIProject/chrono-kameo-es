@@ -1,4 +1,5 @@
 use super::*;
+use crate::recovery_policy::command_policy::{self, Checkpoint, DurableSnapshot, PageStep};
 use serde::de::DeserializeOwned;
 use std::fmt;
 
@@ -11,11 +12,7 @@ pub trait Aggregate: Default + Serialize + DeserializeOwned {
     fn apply(&mut self, event: Self::Event) -> StoreResult<()>;
 }
 
-#[derive(Default)]
-pub struct Versioned<A> {
-    pub revision: i64,
-    pub state: A,
-}
+pub use crate::recovery_policy::command_policy::Versioned;
 
 /// A persisted event could not be decoded or applied while replaying this journal.
 #[derive(Debug)]
@@ -102,9 +99,7 @@ impl Journal {
     ) -> Result<bool, CommitError> {
         use CommitError::{Append, BeforeAppend};
 
-        let next = current
-            .revision
-            .checked_add(1)
+        let next = command_policy::next_revision(current.revision)
             .ok_or_else(|| BeforeAppend("stream exhausted".into()))?;
         let payload = serde_json::to_string(&event).map_err(|err| BeforeAppend(err.into()))?;
         let mut state: A = serde_json::to_vec(&current.state)
@@ -117,28 +112,36 @@ impl Journal {
             }
             return Err(BeforeAppend(err));
         }
-        if !self
+        let acknowledged = self
             .0
             .events
             .append(current.revision, &payload)
             .await
-            .map_err(Append)?
-        {
-            return Ok(false);
-        }
-        *current = Versioned {
-            revision: next,
-            state,
-        };
-        Ok(true)
+            .map_err(Append)?;
+        Ok(command_policy::publish_durable(
+            current,
+            Versioned {
+                revision: next,
+                state,
+            },
+            acknowledged,
+        ))
     }
 
     /// Return the recovered state and the revision of the snapshot used, or zero
     /// for an empty snapshot. Concurrent pruning can trigger a bounded reload.
     pub async fn restore<A: Aggregate>(&self) -> StoreResult<(Versioned<A>, i64)> {
+        let (current, snapshot) = self.restore_with_snapshot::<A>().await?;
+        Ok((current, command_policy::saved_revision(&snapshot)))
+    }
+
+    async fn restore_with_snapshot<A: Aggregate>(
+        &self,
+    ) -> StoreResult<(Versioned<A>, DurableSnapshot)> {
         let mut snapshot = self.0.states.load().await?;
         let mut reloads = 0;
         loop {
+            let previous = command_policy::loaded_snapshot(snapshot.as_ref().map(|s| s.revision));
             let mut current = match snapshot {
                 Some(snapshot) => Versioned {
                     revision: snapshot.revision,
@@ -146,7 +149,6 @@ impl Journal {
                 },
                 None => Versioned::default(),
             };
-            let previous = current.revision;
             match self.replay(&mut current).await? {
                 Replay::Complete => return Ok((current, previous)),
                 Replay::InvalidPage => return Err("missing event after snapshot".into()),
@@ -181,27 +183,22 @@ impl Journal {
         current: &mut Versioned<A>,
     ) -> StoreResult<Replay> {
         let end = self.0.events.head().await?;
-        if end < current.revision {
-            return Err("stream head behind snapshot".into());
-        }
+        let mut cursor =
+            command_policy::replay_page(current.revision, end).ok_or(if current.revision < 0 {
+                "invalid snapshot revision"
+            } else {
+                "stream head behind snapshot"
+            })?;
         while current.revision < end {
             let page = self.0.events.read_for_replay(current.revision, end).await?;
             if page.is_empty() {
                 return Ok(Replay::Gap);
             }
-            for (index, record) in page.iter().enumerate() {
-                if record.revision <= current.revision || record.revision > end {
-                    return Ok(Replay::InvalidPage);
-                }
-                if record.revision != current.revision + 1 {
-                    let remaining = &page[index..];
-                    if remaining
-                        .windows(2)
-                        .any(|pair| pair[1].revision <= pair[0].revision || pair[1].revision > end)
-                    {
-                        return Ok(Replay::InvalidPage);
-                    }
-                    return Ok(Replay::Gap);
+            for record in &page {
+                match command_policy::observe(&mut cursor, record.revision) {
+                    PageStep::Fold => {}
+                    PageStep::Skip => continue,
+                    PageStep::Invalid => return Ok(Replay::InvalidPage),
                 }
                 let context = |cause| ReplayError {
                     revision: record.revision,
@@ -211,6 +208,9 @@ impl Journal {
                     serde_json::from_str(&record.payload).map_err(|err| context(err.into()))?;
                 current.state.apply(event).map_err(context)?;
                 current.revision = record.revision;
+            }
+            if command_policy::has_gap(&cursor) {
+                return Ok(Replay::Gap);
             }
         }
         Ok(Replay::Complete)
@@ -233,27 +233,42 @@ impl Journal {
         &self,
         policy: CheckpointPolicy,
         confirmed: Option<i64>,
-    ) -> StoreResult<(i64, bool)> {
-        let (current, previous) = self.restore::<A>().await?;
-        if current.revision == 0 {
-            return Ok((0, false));
-        }
-        if current.revision > previous {
-            let snapshot = Record {
-                revision: current.revision,
-                payload: serde_json::to_string(&current.state)?,
-            };
-            self.0.states.save(&snapshot).await?;
-        }
-        let through = confirmed.map_or(current.revision - 1, |rev| rev.min(current.revision));
-        let more = if policy.prune && through > 0 {
-            self.0
-                .events
-                .prune_batch(through, policy.prune_batch)
-                .await?
-        } else {
-            false
+    ) -> StoreResult<(Checkpoint, bool)> {
+        let (current, previous) = self.restore_with_snapshot::<A>().await?;
+        let persist = async {
+            if current.revision > command_policy::saved_revision(&previous) {
+                let snapshot = Record {
+                    revision: current.revision,
+                    payload: serde_json::to_string(&current.state)?,
+                };
+                command_policy::saved_snapshot(
+                    snapshot.revision,
+                    self.0.states.save(&snapshot).await,
+                )
+            } else {
+                Ok(previous)
+            }
         };
-        Ok((current.revision, more))
+        command_policy::after_confirmation(persist, |durable| async move {
+            let checkpoint = command_policy::plan_cleanup(durable, confirmed, policy.prune);
+            let more = self
+                .prune_checkpoint(&checkpoint, policy.prune_batch)
+                .await?;
+            Ok((checkpoint, more))
+        })
+        .await
+    }
+
+    pub(crate) async fn prune_checkpoint(
+        &self,
+        checkpoint: &Checkpoint,
+        batch: std::num::NonZeroUsize,
+    ) -> StoreResult<bool> {
+        let through = command_policy::prune_through(checkpoint);
+        if through == 0 {
+            Ok(false)
+        } else {
+            self.0.events.prune_batch(through, batch).await
+        }
     }
 }

@@ -59,15 +59,15 @@
           ]
         },
         "prepare": {
-          "operation": "prepare.storage-proof",
+          "operation": "prepare.business-proof",
           "tool": "sh",
           "argv": [
             "-c",
-            "mkdir -p .chrono-harness/state/storage-proof/"
+            "mkdir -p .chrono-harness/state/business-proof/"
           ]
         },
         "verify": {
-          "operation": "verify.recovery-policy",
+          "operation": "verify.business",
           "tool": "verus",
           "argv": [
             "--crate-type=lib",
@@ -77,10 +77,10 @@
             "2",
             "--output-json",
             "--compile",
-            "--emit=link=.chrono-harness/state/storage-proof/verify.recovery-policy.rlib,dep-info=.chrono-harness/state/storage-proof/verify.recovery-policy.rlib.d",
-            "src/recovery_policy.rs",
+            "--emit=link=.chrono-harness/state/business-proof/verify.business.rlib,dep-info=.chrono-harness/state/business-proof/verify.business.rlib.d",
+            "business_verification.rs",
             "-o",
-            ".chrono-harness/state/storage-proof/verify.recovery-policy.rlib",
+            ".chrono-harness/state/business-proof/verify.business.rlib",
             "-Zchecksum-hash-algorithm=sha256"
           ],
           "output_contract": {

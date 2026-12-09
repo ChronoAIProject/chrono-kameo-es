@@ -34,17 +34,17 @@ impl Broadcast {
         season: &str,
     ) -> StoreResult<()> {
         let channel = channel(season)?;
-        let subscription = tokio::time::timeout(Duration::from_secs(3), async {
+        let opening = tokio::time::timeout(Duration::from_secs(3), async {
             let mut subscription = client.get_async_pubsub().await?;
             subscription.subscribe(channel).await?;
             redis::RedisResult::Ok(subscription)
         })
         .await
-        .map_err(|_| "timed out opening broadcast subscription")??;
-        // Preserve the old receiver, including any queued messages, until Redis
-        // acknowledges the replacement subscription.
-        self.subscription = Some(subscription);
-        Ok(())
+        .map_err(|_| "timed out opening broadcast subscription")?;
+        Ok(super::live_policy::finish_subscribe(
+            &mut self.subscription,
+            opening,
+        )?)
     }
 
     pub(super) fn disconnect(&mut self) {
@@ -52,7 +52,7 @@ impl Broadcast {
     }
 
     pub(super) async fn next(&mut self, wait_ms: u64) -> StoreResult<Option<String>> {
-        if !(1..=5_000).contains(&wait_ms) {
+        if !super::live_policy::valid_wait(wait_ms) {
             return Err("broadcast wait must be 1..=5000 milliseconds".into());
         }
         let subscription = self
@@ -64,18 +64,15 @@ impl Broadcast {
             subscription.on_message().next(),
         )
         .await;
-        match received {
-            Err(_) => Ok(None),
-            Ok(None) => {
-                self.disconnect();
-                Err("broadcast subscription closed".into())
-            }
-            Ok(Some(message)) => {
+        let message = super::live_policy::finish_receive(&mut self.subscription, received)
+            .map_err(|()| "broadcast subscription closed")?;
+        message
+            .map(|message| {
                 let text: String = message.get_payload()?;
                 validate_message(&text)?;
-                Ok(Some(text))
-            }
-        }
+                Ok(text)
+            })
+            .transpose()
     }
 }
 

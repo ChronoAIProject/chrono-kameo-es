@@ -1,8 +1,14 @@
 //! The public board shares season settings, while each terminal owns its viewing session.
-use super::{collection, leaderboard, valid_name};
+use super::{
+    board_policy::{self, FilterValue, SettingsWrite},
+    collection, leaderboard, valid_name,
+};
 use chrono_kameo_es::{Aggregate, Entity, Journal, StoreResult};
 use libp2p::PeerId;
-use mongodb::{bson::doc, Database};
+use mongodb::{
+    bson::{doc, Bson, Document},
+    Database,
+};
 use serde::{Deserialize, Serialize};
 use std::num::NonZeroUsize;
 
@@ -18,33 +24,38 @@ pub(super) async fn set_board(
         return Err("invalid season or revision".into());
     }
     leaderboard::check_limit(places)?;
-    let next = expected
-        .checked_add(1)
+    let plan = board_policy::settings_write(season, expected, places)
         .ok_or("settings revision exhausted")?;
-    let boards = collection(db, SETTINGS);
-    let fields = doc! {"places": i64::from(places), "revision": next};
-    let updated = if expected == 0 {
-        // Concurrent creators query the same unique _id. Only its creator changes the settings.
-        boards
-            .update_one(doc! {"_id":season}, doc! {"$setOnInsert":fields})
-            .upsert(true)
-            .await?
-            .upserted_id
-            .is_some()
-    } else {
-        boards
-            .update_one(
-                doc! {"_id":season,"revision":expected},
-                doc! {"$set":fields},
-            )
-            .await?
-            .matched_count
-            == 1
-    };
-    if !updated {
-        return Err("settings version conflict".into());
-    }
-    Ok(next)
+    let (filter, update) = settings_documents(&plan);
+    let receipt = collection(db, SETTINGS)
+        .update_one(filter, update)
+        .upsert(plan.upsert)
+        .await?;
+    plan.acknowledged(receipt.upserted_id.is_some(), receipt.matched_count)
+        .ok_or_else(|| "settings version conflict".into())
+}
+
+fn settings_documents(plan: &SettingsWrite<'_>) -> (Document, Document) {
+    let filter = plan
+        .filter
+        .into_iter()
+        .flatten()
+        .map(|(name, value)| {
+            let bson = match value {
+                FilterValue::Season(season) => Bson::from(season),
+                FilterValue::Revision(revision) => Bson::from(revision),
+            };
+            (name.to_owned(), bson)
+        })
+        .collect();
+    let fields: Document = plan
+        .fields
+        .into_iter()
+        .map(|(name, value)| (name.to_owned(), Bson::from(value)))
+        .collect();
+    let mut update = Document::new();
+    update.insert(plan.operator, fields);
+    (filter, update)
 }
 
 pub(super) async fn settings(db: &Database, season: &str) -> StoreResult<(i64, u32)> {
@@ -70,7 +81,7 @@ impl Aggregate for Views {
     type Event = ViewEvent;
 
     fn apply(&mut self, ViewEvent::Viewed: ViewEvent) -> StoreResult<()> {
-        self.0 = self.0.checked_add(1).ok_or("view count exhausted")?;
+        self.0 = board_policy::viewed(self.0).ok_or("view count exhausted")?;
         Ok(())
     }
 }
@@ -99,18 +110,14 @@ impl Viewer {
     }
 
     pub(super) fn follow(&mut self, season: &str) -> StoreResult<()> {
-        if !valid_name(season) {
+        if !board_policy::follow(&mut self.season, season) {
             return Err("invalid season".into());
         }
-        self.season = Some(season.to_owned());
         Ok(())
     }
 
     pub(super) async fn board(&mut self, db: &Database) -> StoreResult<()> {
-        let season = self
-            .season
-            .as_deref()
-            .ok_or("follow a season on this node first")?;
+        let season = board_policy::followed_season(&self.season)?;
         let (revision, places) = settings(db, season).await?;
         let rows = leaderboard::top(db, season, places).await?;
         let rows = serde_json::to_string(&rows)?;
@@ -148,5 +155,30 @@ impl Viewer {
             writer.flush().await?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compare_and_set_filter_reaches_the_mongo_command() {
+        let create = board_policy::settings_write("autumn", 0, 4).unwrap();
+        assert_eq!(
+            settings_documents(&create),
+            (
+                doc! { "_id": "autumn" },
+                doc! { "$setOnInsert": { "places": 4_i64, "revision": 1_i64 } }
+            )
+        );
+        let update = board_policy::settings_write("spring", 19, 2).unwrap();
+        assert_eq!(
+            settings_documents(&update),
+            (
+                doc! { "_id": "spring", "revision": 19_i64 },
+                doc! { "$set": { "places": 2_i64, "revision": 20_i64 } }
+            )
+        );
     }
 }

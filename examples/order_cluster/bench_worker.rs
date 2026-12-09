@@ -1,7 +1,8 @@
 //! Execute one node's share of a benchmark phase using the ordinary application paths.
 use super::{
-    benchmark::{MAX_CLIENTS, MAX_OPERATIONS},
-    leaderboard, route_score, valid_name, Members, Score,
+    leaderboard,
+    live_policy::{self, MAX_CLIENTS, MAX_OPERATIONS},
+    route_score, valid_name, Members, Score,
 };
 use chrono_kameo_es::StoreResult;
 use futures::{future, stream, StreamExt};
@@ -81,10 +82,8 @@ impl Phase {
 }
 
 fn checked_range(start: usize, count: usize) -> StoreResult<Range<usize>> {
-    let end = start.checked_add(count).ok_or("benchmark range overflow")?;
-    if count == 0 || end > MAX_OPERATIONS {
-        return Err(format!("empty range or end exceeds {MAX_OPERATIONS}").into());
-    }
+    let end = live_policy::range_end(start, count)
+        .ok_or_else(|| format!("empty range or end exceeds {MAX_OPERATIONS}"))?;
     Ok(start..end)
 }
 
@@ -99,7 +98,7 @@ where
     F: FnMut(usize) -> Fut,
     Fut: Future<Output = StoreResult<u64>>,
 {
-    if !(1..=MAX_CLIENTS).contains(&clients) {
+    if !live_policy::valid_clients(clients) {
         return Err(format!("clients must be between 1 and {MAX_CLIENTS}").into());
     }
     let mut samples = Vec::with_capacity(range.len());

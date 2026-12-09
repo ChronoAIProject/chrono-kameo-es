@@ -3,20 +3,28 @@
 mod bench_worker;
 #[path = "order_cluster/benchmark.rs"]
 mod benchmark;
+#[path = "order_cluster/board_policy.rs"]
+mod board_policy;
 #[path = "order_cluster/broadcast.rs"]
 mod broadcast;
 #[path = "order_cluster/demo.rs"]
 mod demo;
 #[path = "order_cluster/leaderboard.rs"]
 mod leaderboard;
+#[path = "order_cluster/lease_policy.rs"]
+mod lease_policy;
 #[path = "order_cluster/live_demo.rs"]
 mod live_demo;
+#[path = "order_cluster/live_policy.rs"]
+mod live_policy;
 #[path = "support/order.rs"]
 mod model;
 #[path = "order_cluster/network.rs"]
 mod network;
 #[path = "order_cluster/presence.rs"]
 mod presence;
+#[path = "order_cluster/ranking_policy.rs"]
+mod ranking_policy;
 #[path = "order_cluster/realtime.rs"]
 mod realtime;
 #[path = "order_cluster/tournament.rs"]
@@ -108,12 +116,14 @@ impl Message<Activate> for OrderHost {
         _: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
         // The host mailbox serializes activation. Lookup can miss while registration propagates.
-        if let Some(actor) = self.orders.get(&id) {
-            if actor.is_alive() {
-                return Ok(actor.into_remote_ref().await);
+        let cached = self.orders.get(&id).map(|actor| (actor, actor.is_alive()));
+        match board_policy::activation(cached) {
+            board_policy::Activation::Reuse(actor) => return Ok(actor.into_remote_ref().await),
+            board_policy::Activation::AwaitRetirement(actor) => {
+                // Let the old actor remove its registry entry before reusing the name.
+                let _ = actor.wait_for_shutdown_result().await;
             }
-            // Let the old actor remove its registry entry before reusing the name.
-            let _ = actor.wait_for_shutdown_result().await;
+            board_policy::Activation::Spawn => {}
         }
         let journal = journal(&self.database, &id).map_err(|error| error.to_string())?;
         let actor = OrderActor::spawn(OrderActor(Entity::open(journal, false)));
@@ -184,17 +194,25 @@ fn journal(database: &Database, id: &str) -> StoreResult<Journal> {
 type Members = BTreeMap<String, PeerId>;
 
 fn owner<'a>(id: &str, members: &'a Members) -> Option<(&'a str, PeerId)> {
-    members
-        .iter()
-        .max_by_key(|(name, _)| {
-            // Rendezvous hashing uses the stable node name. Peer IDs can change on restart.
-            Sha256::new()
-                .chain_update(id)
-                .chain_update([0])
-                .chain_update(name.as_bytes())
-                .finalize()
-        })
-        .map(|(name, peer)| (name.as_str(), *peer))
+    // Membership is ordered by stable node name. A tied digest selects the last name.
+    let mut owners = board_policy::owners();
+    for (name, peer) in members {
+        let digest: [u8; 32] = Sha256::new()
+            .chain_update(id)
+            .chain_update([0])
+            .chain_update(name.as_bytes())
+            .finalize()
+            .into();
+        let (high, low) = digest.split_at(16);
+        owners.consider(
+            (name.as_str(), *peer),
+            (
+                u128::from_be_bytes(high.try_into().expect("16-byte high word")),
+                u128::from_be_bytes(low.try_into().expect("16-byte low word")),
+            ),
+        );
+    }
+    owners.selected()
 }
 
 fn parse_members(entries: &[&str], local: (&str, PeerId)) -> StoreResult<Members> {
@@ -205,23 +223,18 @@ fn parse_members(entries: &[&str], local: (&str, PeerId)) -> StoreResult<Members
             return Err("invalid node name".into());
         }
         let peer = peer.parse()?;
-        if members.values().any(|registered| *registered == peer)
-            || members.insert(name.to_owned(), peer).is_some()
-        {
+        if !board_policy::add_member(&mut members, name.to_owned(), peer) {
             return Err("duplicate node name or peer ID".into());
         }
     }
-    if members.get(local.0) != Some(&local.1) {
+    if !board_policy::named_member(&members, &local.0.to_owned(), &local.1) {
         return Err("members must include this node and its current peer ID".into());
     }
     Ok(members)
 }
 
 fn valid_name(value: &str) -> bool {
-    !value.is_empty()
-        && value
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+    board_policy::valid_name(value.as_bytes())
 }
 
 async fn find<A>(
@@ -252,7 +265,7 @@ async fn route(
     members: &Members,
 ) -> StoreResult<(&'static str, RemoteActorRef<OrderActor>)> {
     if let Some(actor) = find(order_name(id), |peer| {
-        members.values().any(|member| member == peer)
+        board_policy::configured_peer(members, peer)
     })
     .await?
     {

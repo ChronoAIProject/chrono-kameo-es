@@ -1,14 +1,14 @@
 //! A closed-loop three-peer benchmark over the same score and top operations as the demo.
-use super::{demo, valid_name};
+use super::{
+    demo,
+    live_policy::{self, MAX_CLIENTS, MAX_OPERATIONS, PEERS},
+    valid_name,
+};
 use chrono_kameo_es::StoreResult;
 use demo::{Node, Ready};
 use mongodb::bson::oid::ObjectId;
 use serde::Serialize;
 use std::{env, ops::Range, time::Instant};
-
-pub(super) const MAX_OPERATIONS: usize = 1_000_000;
-pub(super) const MAX_CLIENTS: usize = 256;
-const PEERS: usize = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub(super) struct Load {
@@ -26,14 +26,12 @@ impl Load {
                 return Err("usage: order_cluster bench [RESULTS REQUESTS CLIENTS_PER_NODE]".into())
             }
         };
-        if !(PEERS..=MAX_OPERATIONS).contains(&results)
-            || !(PEERS..=MAX_OPERATIONS).contains(&requests)
-        {
+        if !live_policy::valid_load(results) || !live_policy::valid_load(requests) {
             return Err(
                 format!("results and requests must each be in {PEERS}..={MAX_OPERATIONS}").into(),
             );
         }
-        if !(1..=MAX_CLIENTS).contains(&clients_per_node) {
+        if !live_policy::valid_clients(clients_per_node) {
             return Err(format!("clients per node must be in 1..={MAX_CLIENTS}").into());
         }
         Ok(Self {
@@ -148,9 +146,7 @@ fn workloads(
 }
 
 fn shard(total: usize, index: usize) -> Range<usize> {
-    let extra = total % PEERS;
-    let start = index * (total / PEERS) + index.min(extra);
-    start..start + total / PEERS + usize::from(index < extra)
+    live_policy::shard_boundary(total, index)..live_policy::shard_boundary(total, index + 1)
 }
 
 fn run_phase(
@@ -210,14 +206,11 @@ fn run_phase(
 }
 
 pub(super) fn percentile(sorted: &[u64], percent: usize) -> u64 {
-    sorted[(sorted.len() * percent).div_ceil(100) - 1]
+    sorted[live_policy::percentile_index(sorted.len(), percent)]
 }
 
 fn expected_ranking(results: usize) -> Ranking {
-    let mut totals = [0_i64; 32];
-    for index in 0..results {
-        totals[index % 32] += 1 + (index % 7) as i64;
-    }
+    let totals = live_policy::expected_points(results);
     let mut ranking: Vec<_> = totals
         .iter()
         .enumerate()

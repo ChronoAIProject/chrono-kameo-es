@@ -41,6 +41,11 @@ where
     }
     let first = queue.receive().await?.ok_or("first delivery missing")?;
     assert_eq!(first.record.revision, 1);
+    // A real receipt paired with a different payload must leave the FIFO intact.
+    let mut mismatched = first.clone();
+    mismatched.record.payload.push('0');
+    assert!(queue.acknowledge(&mismatched).await.is_err());
+    assert_eq!(queue.receive().await?.as_ref(), Some(&first));
     assert!(journal.0.events.append(0, &first.record.payload).await?);
     maintenance.checkpoint::<Total>(true).await?;
     assert_eq!(maintenance.0.states.load().await?.unwrap().revision, 1);

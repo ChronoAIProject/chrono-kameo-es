@@ -1,11 +1,16 @@
 //! Immutable result streams and a rebuildable, one-document-per-result read model.
-use super::{collection, valid_name};
+use super::{
+    board_policy::{self, Contribution, Submission},
+    collection,
+    ranking_policy::{self, Value},
+    valid_name,
+};
 use chrono_kameo_es::{
     projection::{MongoProjection, ProjectionStore},
     Aggregate, CommandError, Entity, Journal, StoreResult,
 };
 use mongodb::{
-    bson::{doc, Document},
+    bson::{doc, Bson, Document},
     options::Collation,
     Database,
 };
@@ -14,34 +19,53 @@ use serde_json::json;
 
 const CONTRIBUTIONS: &str = "leaderboardContributions";
 
+fn key_string(bytes: Vec<u8>) -> String {
+    // The verified builder concatenates UTF-8 inputs and ASCII separators.
+    String::from_utf8(bytes).expect("leaderboard key is assembled from UTF-8 components")
+}
+
 pub(super) fn stream_name(season: &str, result: &str) -> String {
-    format!("leaderboard/{season}/{result}")
+    key_string(ranking_policy::stream_id(
+        season.as_bytes(),
+        result.as_bytes(),
+    ))
 }
 
-fn season_filter(season: &str) -> StoreResult<Document> {
-    if !valid_name(season) {
-        return Err("invalid season".into());
+impl From<Value> for Bson {
+    fn from(value: Value) -> Self {
+        match value {
+            Value::Text(text) => text.into(),
+            Value::Key(bytes) => key_string(bytes).into(),
+            Value::Int(n) => n.into(),
+            Value::Long(n) => n.into(),
+            Value::One(key, item) => {
+                let mut doc = Document::new();
+                doc.insert(key, Bson::from(*item));
+                doc.into()
+            }
+            Value::Two(first_key, first, second_key, second) => {
+                let mut doc = Document::new();
+                doc.insert(first_key, Bson::from(*first));
+                doc.insert(second_key, Bson::from(*second));
+                doc.into()
+            }
+        }
     }
-    // '0' immediately follows '/' in simple collation. The default _id index
-    // serves both scans, and season "s" never includes results from "s2".
-    Ok(doc! {"_id": {"$gte": stream_name(season, ""), "$lt": format!("leaderboard/{season}0")}})
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-struct Contribution {
-    player: String,
-    points: i32,
+fn document(value: Value) -> Document {
+    match Bson::from(value) {
+        Bson::Document(doc) => doc,
+        _ => unreachable!("ranking stages and season filters are always documents"),
+    }
 }
 
 impl Contribution {
     fn validate(&self) -> StoreResult<()> {
-        if !valid_name(&self.player) {
-            return Err("invalid player".into());
-        }
-        if self.points <= 0 {
-            return Err("points must be positive".into());
-        }
-        Ok(())
+        Ok(board_policy::validate_score(
+            self.player.as_bytes(),
+            self.points,
+        )?)
     }
 
     async fn project(
@@ -62,10 +86,9 @@ impl Aggregate for ScoredResult {
 
     fn apply(&mut self, value: Contribution) -> StoreResult<()> {
         value.validate()?;
-        if self.0.is_some() {
+        if !board_policy::record(&mut self.0, value) {
             return Err("result already recorded".into());
         }
-        self.0 = Some(value);
         Ok(())
     }
 }
@@ -89,11 +112,13 @@ pub(super) async fn score(
     let journal = Journal::mongo(db, &stream)?;
     let mut entity = Entity::<ScoredResult>::open(journal, false);
     let decision = entity
-        .execute(|state| match &state.0 {
-            None => Ok(submitted.clone()),
-            Some(prior) if prior == &submitted => Err("duplicate"),
-            Some(_) => Err("conflicting result"),
-        })
+        .execute(
+            |state| match board_policy::submission(state.0.as_ref(), &submitted) {
+                Submission::Record => Ok(submitted.clone()),
+                Submission::Duplicate => Err("duplicate"),
+                Submission::Conflict => Err("conflicting result"),
+            },
+        )
         .await;
     let (status, revision) = match decision {
         Ok(revision) => ("recorded", revision),
@@ -114,7 +139,7 @@ pub(super) async fn score(
 }
 
 pub(super) fn check_limit(limit: u32) -> StoreResult<()> {
-    if !(1..=100).contains(&limit) {
+    if !board_policy::valid_limit(limit) {
         return Err("limit must be between 1 and 100".into());
     }
     Ok(())
@@ -126,29 +151,36 @@ pub(super) async fn top(
     limit: u32,
 ) -> StoreResult<Vec<(String, i64)>> {
     check_limit(limit)?;
-    let pipeline = [
-        doc! {"$match": season_filter(season)?},
-        doc! {"$group": {"_id": "$player", "total": {"$sum": {"$toLong": "$points"}}}},
-        doc! {"$sort": {"total": -1, "_id": 1}},
-        doc! {"$limit": i64::from(limit)},
-    ];
+    if !valid_name(season) {
+        return Err("invalid season".into());
+    }
+    let pipeline = ranking_policy::ranking(season.as_bytes(), limit).map(document);
     let mut cursor = collection(db, CONTRIBUTIONS)
         .aggregate(pipeline)
         .collation(Collation::builder().locale("simple").build())
         .await?;
-    let mut rows = Vec::new();
+    let mut rows: Vec<(String, i64)> = Vec::new();
     while cursor.advance().await? {
         let row = cursor.deserialize_current()?;
         // MongoDB promotes an overflowing Long sum to Double. get_i64 rejects
         // it so a rounded or truncated score is never returned.
-        rows.push((row.get_str("_id")?.to_owned(), row.get_i64("total")?));
+        let player = row.get_str("_id")?;
+        let points = row.get_i64("total")?;
+        let previous = rows.last().map(|(name, score)| (name.as_bytes(), *score));
+        if !board_policy::ranked_row(limit, rows.len(), previous, player.as_bytes(), points) {
+            return Err("leaderboard result violates the requested limit or ranking".into());
+        }
+        rows.push((player.to_owned(), points));
     }
     Ok(rows)
 }
 
 pub(super) async fn rebuild(db: &Database, season: &str) -> StoreResult<usize> {
+    if !valid_name(season) {
+        return Err("invalid season".into());
+    }
     let mut bindings = collection(db, "stateSnapshots")
-        .find(season_filter(season)?)
+        .find(document(ranking_policy::season_filter(season.as_bytes())))
         .collation(Collation::builder().locale("simple").build())
         .projection(doc! {"_id": 1})
         .await?;
@@ -273,7 +305,9 @@ mod tests {
         assert_eq!(top(db, "s", 1).await?, expected[..1]);
         assert_eq!(top(db, "s", 100).await?, expected);
 
-        target.delete_many(season_filter("s")?).await?;
+        target
+            .delete_many(document(ranking_policy::season_filter(b"s")))
+            .await?;
         Journal::mongo(db, &stream_name("s", "empty"))?
             .restore::<ScoredResult>()
             .await?;

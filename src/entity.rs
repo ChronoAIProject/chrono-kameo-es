@@ -1,5 +1,6 @@
 //! Cached command handling for one logical stream. The caller serializes local access.
 use crate::journal::{CommitError, Replay};
+use crate::recovery_policy::command_policy;
 use crate::{Aggregate, Journal, StoreResult, Versioned};
 use std::time::Duration;
 use tokio::sync::watch;
@@ -62,8 +63,7 @@ impl CheckpointPolicy {
     }
 
     fn due(self, revision: i64, snapshot: i64) -> bool {
-        self.every_events
-            .is_some_and(|count| revision.saturating_sub(snapshot) as i128 >= count.get() as i128)
+        command_policy::checkpoint_due(revision, snapshot, self.every_events.map(NonZeroUsize::get))
     }
 }
 
@@ -211,54 +211,57 @@ where
                 cached = Some(current);
             }
             let current = cached.as_mut().expect("restored above");
-            let rejection = match decide(&current.state) {
-                Ok(event) => match self.journal.try_commit(current, event).await {
-                    Ok(true) => {
-                        let revision = current.revision;
-                        self.activity.send_modify(|progress| {
-                            progress.revision = revision;
-                            progress.confirmed = Some(revision);
-                        });
-                        self.current = cached;
-                        return Ok(revision);
-                    }
-                    Ok(false) => None,
-                    Err(CommitError::BeforeAppend(err)) => {
-                        self.current = cached;
-                        return Err(Unavailable(err));
-                    }
-                    Err(CommitError::Append(err)) => {
-                        if self.policy.prune && err.is::<crate::RedisStreamFull>() {
-                            // Preserve a foreign head for FIFO redelivery. Older
-                            // revisions are safe under the standalone checkpoint rule.
-                            let through = self
-                                .activity
-                                .borrow()
-                                .confirmed
-                                .unwrap_or(0)
-                                .max(current.revision.saturating_sub(1));
-                            self.journal
-                                .checkpoint_through::<A>(self.policy, Some(through))
-                                .await
-                                .map_err(Unavailable)?;
+            let rejection =
+                match decide(&current.state) {
+                    Ok(event) => match self.journal.try_commit(current, event).await {
+                        Ok(true) => {
+                            let revision = current.revision;
+                            self.activity.send_modify(|progress| {
+                                progress.revision = revision;
+                                progress.confirmed = Some(revision);
+                            });
+                            self.current = cached;
+                            return Ok(revision);
                         }
-                        return Err(Unavailable(err));
-                    }
-                },
-                Err(reason) => Some(reason),
-            };
+                        Ok(false) => None,
+                        Err(CommitError::BeforeAppend(err)) => {
+                            self.current = cached;
+                            return Err(Unavailable(err));
+                        }
+                        Err(CommitError::Append(err)) => {
+                            if self.policy.prune && err.is::<crate::RedisStreamFull>() {
+                                // Preserve a foreign head for FIFO redelivery. Older
+                                // revisions are safe under the standalone checkpoint rule.
+                                let through =
+                                    self.activity.borrow().confirmed.unwrap_or(0).max(
+                                        command_policy::checkpoint_limit(current.revision, None),
+                                    );
+                                self.journal
+                                    .checkpoint_through::<A>(self.policy, Some(through))
+                                    .await
+                                    .map_err(Unavailable)?;
+                            }
+                            return Err(Unavailable(err));
+                        }
+                    },
+                    Err(reason) => Some(reason),
+                };
             let previous = current.revision;
             match self.journal.replay(current).await.map_err(Unavailable)? {
-                Replay::Complete => {
-                    if current.revision > previous {
-                        self.activity
-                            .send_modify(|progress| progress.revision = current.revision);
+                Replay::Complete => match command_policy::refreshed(previous, current.revision) {
+                    command_policy::Refreshed::Advanced => self
+                        .activity
+                        .send_modify(|progress| progress.revision = current.revision),
+                    command_policy::Refreshed::SameRevision => {
+                        if let Some(reason) = rejection {
+                            self.current = cached;
+                            return Err(Rejected(reason));
+                        }
                     }
-                    if let Some(reason) = rejection.filter(|_| current.revision == previous) {
-                        self.current = cached;
-                        return Err(Rejected(reason));
+                    command_policy::Refreshed::Regressed => {
+                        return Err(Unavailable("stream head behind snapshot".into()));
                     }
-                }
+                },
                 Replay::Gap => cached = None,
                 Replay::InvalidPage => {
                     return Err(Unavailable("missing event after snapshot".into()));
@@ -307,8 +310,8 @@ async fn maintain<A: Aggregate + Send + Sync>(
             .checkpoint_through::<A>(policy, progress.confirmed)
             .await
         {
-            Ok((saved, more)) => {
-                snapshot = saved;
+            Ok((checkpoint, more)) => {
+                snapshot = command_policy::checkpoint_revision(&checkpoint);
                 // Count-triggered cleanup can drain covered history even on a busy stream.
                 drain = more && policy.every_events.is_some();
                 if !more && activity.changed().await.is_err() {

@@ -21,8 +21,12 @@ impl ProjectionStore for MongoProjection {
         let mut row = bson::serialize_to_document(&fields)?;
         row.insert("_id", id);
         row.insert("revision", revision);
+        let newer = crate::mongo::revision_update_condition(
+            revision,
+            doc! {"$ifNull":["$revision",0]}.into(),
+        );
         let replace = doc! {"$replaceWith":{"$cond":[
-            {"$gt":[revision,{"$ifNull":["$revision",0]}]}, {"$literal":row}, "$$ROOT"
+            newer, {"$literal":row}, "$$ROOT"
         ]}};
         self.0
             .update_one(doc! {"_id":id}, vec![replace])
@@ -35,7 +39,10 @@ impl ProjectionStore for MongoProjection {
 #[cfg(feature = "elasticsearch")]
 pub mod elastic {
     use super::*;
-    use reqwest::{Client, StatusCode, Url};
+    use crate::recovery_policy::storage_policy::{
+        elastic_receipt, elastic_response, external_version_query, ElasticResponse,
+    };
+    use reqwest::{Client, Url};
 
     pub struct ElasticsearchProjection {
         http: Client,
@@ -68,34 +75,42 @@ pub mod elastic {
                 .pop_if_empty()
                 .extend(["_doc", id]);
             url.query_pairs_mut()
-                .append_pair("version", &revision.to_string())
-                .append_pair("version_type", "external");
+                .extend_pairs(external_version_query(&revision.to_string()));
             let response = self.http.put(url.clone()).json(&fields).send().await?;
-            if response.url() != &url {
-                return Err("Elasticsearch projection update followed a redirect".into());
-            }
             let status = response.status();
-            if status.is_success() {
-                let receipt: Value = response.json().await?;
-                if receipt["_id"].as_str() == Some(id)
-                    && receipt["_version"].as_i64() == Some(revision)
-                    && matches!(receipt["result"].as_str(), Some("created" | "updated"))
-                {
-                    return Ok(());
+            match elastic_response(response.url() == &url, status.as_u16()) {
+                ElasticResponse::Redirect => {
+                    Err("Elasticsearch projection update followed a redirect".into())
                 }
-                return Err(
-                    "Elasticsearch did not confirm the requested document and version".into(),
-                );
-            }
-            if status == StatusCode::CONFLICT {
-                let detail: Value = response.json().await?;
-                if detail["error"]["type"] == "version_conflict_engine_exception" {
-                    return Ok(());
+                ElasticResponse::Receipt => {
+                    let receipt: Value = response.json().await?;
+                    if elastic_receipt(
+                        receipt["_id"].as_str() == Some(id),
+                        receipt["_version"].as_i64(),
+                        revision,
+                        matches!(receipt["result"].as_str(), Some("created" | "updated")),
+                    ) {
+                        Ok(())
+                    } else {
+                        Err(
+                            "Elasticsearch did not confirm the requested document and version"
+                                .into(),
+                        )
+                    }
                 }
-                return Err("Elasticsearch rejected projection update".into());
+                ElasticResponse::Conflict => {
+                    let detail: Value = response.json().await?;
+                    if detail["error"]["type"] == "version_conflict_engine_exception" {
+                        Ok(())
+                    } else {
+                        Err("Elasticsearch rejected projection update".into())
+                    }
+                }
+                ElasticResponse::HttpError => {
+                    response.error_for_status()?;
+                    Err(format!("Elasticsearch projection update returned HTTP {status}").into())
+                }
             }
-            response.error_for_status()?;
-            Err(format!("Elasticsearch projection update returned HTTP {status}").into())
         }
     }
 }

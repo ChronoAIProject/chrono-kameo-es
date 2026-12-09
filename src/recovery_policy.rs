@@ -1,4 +1,10 @@
-//! Decisions shared by the live adapters and the standalone Verus check.
+//! Production storage and entity decision functions shared with the Verus check.
+
+#[path = "command_policy.rs"]
+pub(crate) mod command_policy;
+#[path = "storage_policy.rs"]
+pub(crate) mod storage_policy;
+
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 

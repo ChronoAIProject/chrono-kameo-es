@@ -1,5 +1,5 @@
 //! The launcher delivers one batch over private pipes after all three workers are ready.
-use super::Request;
+use super::{business_policy, Request};
 use chrono_kameo_es::StoreResult;
 use sha2::{Digest, Sha256};
 use std::{
@@ -12,16 +12,12 @@ const COUNT: usize = 3;
 
 // A named order goes to one fixed slot. Reconciliation scans the entire database once.
 fn assignments(request: &Request) -> [Option<&Request>; COUNT] {
-    let slot = match request {
-        Request::MemoryDemo => return [Some(request); COUNT],
-        Request::Ship(id) | Request::Project(id) => {
-            usize::from(Sha256::digest(id.as_bytes())[0]) % COUNT
-        }
-        Request::Reconcile => 0,
+    let key = match request {
+        Request::MemoryDemo => None,
+        Request::Ship(id) | Request::Project(id) => Some(Sha256::digest(id.as_bytes())[0]),
+        Request::Reconcile => Some(0),
     };
-    let mut jobs = [None; COUNT];
-    jobs[slot] = Some(request);
-    jobs
+    business_policy::assignments(key).map(|assigned| assigned.then_some(request))
 }
 
 #[tokio::main(flavor = "current_thread")]

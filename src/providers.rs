@@ -7,7 +7,9 @@ fn redis_event_max_entries(value: &str) -> StoreResult<NonZeroU32> {
     value
         .parse::<NonZeroU32>()
         .ok()
-        .filter(|limit| limit.get() >= 2)
+        .filter(|limit| {
+            crate::recovery_policy::storage_policy::capacity_allows_recovery(limit.get())
+        })
         .ok_or_else(|| "REDIS_EVENT_MAX_ENTRIES must be an integer from 2 to 4294967295".into())
 }
 

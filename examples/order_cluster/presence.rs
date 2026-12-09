@@ -3,20 +3,7 @@ use super::valid_name;
 use chrono_kameo_es::StoreResult;
 use redis::aio::MultiplexedConnection;
 
-// Every live session has one sorted-set entry scored by its absolute expiry.
-// Keep the set itself alive until its last member expires, including when a
-// heartbeat shortens the previous longest lease.
-const PRESENCE: &str = r#"
-local clock = redis.call('TIME')
-local now = tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)
-redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now)
-if ARGV[1] then
-    redis.call('ZADD', KEYS[1], now + tonumber(ARGV[2]), ARGV[1])
-    local latest = redis.call('ZRANGE', KEYS[1], -1, -1, 'WITHSCORES')
-    redis.call('PEXPIREAT', KEYS[1], latest[2])
-end
-return redis.call('ZCARD', KEYS[1])
-"#;
+use super::lease_policy::presence_script;
 
 fn key(season: &str) -> String {
     format!("chrono-kameo-es:presence:{season}")
@@ -31,12 +18,12 @@ pub(super) async fn execute(
         return Err("invalid season".into());
     }
     let mut command = redis::cmd("EVAL");
-    command.arg(PRESENCE).arg(1).arg(key(season));
+    command.arg(presence_script()).arg(1).arg(key(season));
     if let Some((session, ttl_ms)) = heartbeat {
         if !valid_name(session) {
             return Err("invalid session".into());
         }
-        if !(1..=60_000).contains(&ttl_ms) {
+        if !super::live_policy::valid_lease(ttl_ms) {
             return Err("heartbeat TTL must be between 1 and 60000 milliseconds".into());
         }
         command.arg(session).arg(ttl_ms);
