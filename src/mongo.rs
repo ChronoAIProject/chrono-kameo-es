@@ -88,8 +88,8 @@ impl StateStore for MongoStateStore {
 
 /// MongoDB evaluates this guard against the stored value inside the atomic update.
 pub(super) fn revision_update_condition(incoming: i64, stored: bson::Bson) -> bson::Bson {
-    match storage_policy::newest_replaceable_revision(incoming) {
-        Some(bound) => doc! {"$lte": [stored, bound]}.into(),
+    match storage_policy::revision_predicate(incoming) {
+        Some((operator, bound)) => doc! {operator: [stored, bound]}.into(),
         None => false.into(),
     }
 }

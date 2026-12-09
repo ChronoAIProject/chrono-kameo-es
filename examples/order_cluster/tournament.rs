@@ -1,11 +1,14 @@
 //! The public board shares season settings, while each terminal owns its viewing session.
 use super::{
-    board_policy::{self, SettingsWrite},
+    board_policy::{self, FilterValue, SettingsWrite},
     collection, leaderboard, valid_name,
 };
 use chrono_kameo_es::{Aggregate, Entity, Journal, StoreResult};
 use libp2p::PeerId;
-use mongodb::{bson::doc, Database};
+use mongodb::{
+    bson::{doc, Bson, Document},
+    Database,
+};
 use serde::{Deserialize, Serialize};
 use std::num::NonZeroUsize;
 
@@ -21,32 +24,38 @@ pub(super) async fn set_board(
         return Err("invalid season or revision".into());
     }
     leaderboard::check_limit(places)?;
-    let plan = board_policy::settings_write(expected).ok_or("settings revision exhausted")?;
-    let boards = collection(db, SETTINGS);
-    let fields = |revision| doc! {"places": i64::from(places), "revision": revision};
-    let (next, updated) = match plan {
-        // Only the creator updates settings when the expected revision is zero.
-        SettingsWrite::Create(next) => {
-            let result = boards
-                .update_one(doc! {"_id":season}, doc! {"$setOnInsert":fields(next)})
-                .upsert(true)
-                .await?;
-            (next, result.upserted_id.is_some())
-        }
-        SettingsWrite::Update(next) => {
-            let result = boards
-                .update_one(
-                    doc! {"_id":season,"revision":expected},
-                    doc! {"$set":fields(next)},
-                )
-                .await?;
-            (next, result.matched_count == 1)
-        }
-    };
-    if !updated {
-        return Err("settings version conflict".into());
-    }
-    Ok(next)
+    let plan = board_policy::settings_write(season, expected, places)
+        .ok_or("settings revision exhausted")?;
+    let (filter, update) = settings_documents(&plan);
+    let receipt = collection(db, SETTINGS)
+        .update_one(filter, update)
+        .upsert(plan.upsert)
+        .await?;
+    plan.acknowledged(receipt.upserted_id.is_some(), receipt.matched_count)
+        .ok_or_else(|| "settings version conflict".into())
+}
+
+fn settings_documents(plan: &SettingsWrite<'_>) -> (Document, Document) {
+    let filter = plan
+        .filter
+        .into_iter()
+        .flatten()
+        .map(|(name, value)| {
+            let bson = match value {
+                FilterValue::Season(season) => Bson::from(season),
+                FilterValue::Revision(revision) => Bson::from(revision),
+            };
+            (name.to_owned(), bson)
+        })
+        .collect();
+    let fields: Document = plan
+        .fields
+        .into_iter()
+        .map(|(name, value)| (name.to_owned(), Bson::from(value)))
+        .collect();
+    let mut update = Document::new();
+    update.insert(plan.operator, fields);
+    (filter, update)
 }
 
 pub(super) async fn settings(db: &Database, season: &str) -> StoreResult<(i64, u32)> {
@@ -146,5 +155,30 @@ impl Viewer {
             writer.flush().await?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compare_and_set_filter_reaches_the_mongo_command() {
+        let create = board_policy::settings_write("autumn", 0, 4).unwrap();
+        assert_eq!(
+            settings_documents(&create),
+            (
+                doc! { "_id": "autumn" },
+                doc! { "$setOnInsert": { "places": 4_i64, "revision": 1_i64 } }
+            )
+        );
+        let update = board_policy::settings_write("spring", 19, 2).unwrap();
+        assert_eq!(
+            settings_documents(&update),
+            (
+                doc! { "_id": "spring", "revision": 19_i64 },
+                doc! { "$set": { "places": 2_i64, "revision": 20_i64 } }
+            )
+        );
     }
 }

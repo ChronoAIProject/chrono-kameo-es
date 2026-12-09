@@ -126,7 +126,7 @@ fn committed_offset(
 impl WriteQueue for KafkaQueue {
     async fn advance_pruned_history(&self, delivery: &Delivery) -> StoreResult<bool> {
         let mut cursor = self.cursor.lock().await;
-        if cursor.pending.as_ref() != Some(delivery) {
+        if !storage_policy::pending_matches(cursor.pending.as_ref(), delivery) {
             return Ok(false);
         }
         let Some(next) = crate::recovery_policy::next_history_offset(
@@ -169,7 +169,12 @@ impl WriteQueue for KafkaQueue {
             return Ok(None);
         }
         let message = tokio::time::timeout(TIMEOUT, self.consumer.recv()).await??;
-        if message.offset() != cursor.offset || message.key() != Some(self.stream.as_bytes()) {
+        if !storage_policy::expected_message(
+            cursor.offset,
+            self.stream.as_bytes(),
+            message.offset(),
+            message.key(),
+        ) {
             return Err("unexpected record in dedicated Kafka queue partition".into());
         }
         let delivery = Delivery {
@@ -183,7 +188,7 @@ impl WriteQueue for KafkaQueue {
     }
     async fn acknowledge(&self, delivery: &Delivery) -> StoreResult<()> {
         let mut cursor = self.cursor.lock().await;
-        if cursor.pending.as_ref() != Some(delivery) {
+        if !storage_policy::pending_matches(cursor.pending.as_ref(), delivery) {
             return Err("Kafka queue acknowledgement mismatch".into());
         }
         let next = crate::recovery_policy::command_policy::next_revision(cursor.offset)

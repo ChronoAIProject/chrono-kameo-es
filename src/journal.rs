@@ -235,20 +235,28 @@ impl Journal {
         confirmed: Option<i64>,
     ) -> StoreResult<(Checkpoint, bool)> {
         let (current, previous) = self.restore_with_snapshot::<A>().await?;
-        let durable = if current.revision > command_policy::saved_revision(&previous) {
-            let snapshot = Record {
-                revision: current.revision,
-                payload: serde_json::to_string(&current.state)?,
-            };
-            command_policy::saved_snapshot(snapshot.revision, self.0.states.save(&snapshot).await)?
-        } else {
-            previous
+        let persist = async {
+            if current.revision > command_policy::saved_revision(&previous) {
+                let snapshot = Record {
+                    revision: current.revision,
+                    payload: serde_json::to_string(&current.state)?,
+                };
+                command_policy::saved_snapshot(
+                    snapshot.revision,
+                    self.0.states.save(&snapshot).await,
+                )
+            } else {
+                Ok(previous)
+            }
         };
-        let checkpoint = command_policy::plan_cleanup(durable, confirmed, policy.prune);
-        let more = self
-            .prune_checkpoint(&checkpoint, policy.prune_batch)
-            .await?;
-        Ok((checkpoint, more))
+        command_policy::after_confirmation(persist, |durable| async move {
+            let checkpoint = command_policy::plan_cleanup(durable, confirmed, policy.prune);
+            let more = self
+                .prune_checkpoint(&checkpoint, policy.prune_batch)
+                .await?;
+            Ok((checkpoint, more))
+        })
+        .await
     }
 
     pub(crate) async fn prune_checkpoint(

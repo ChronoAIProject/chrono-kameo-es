@@ -48,53 +48,72 @@ impl Writer {
         // Recover both sides of the append/ack crash boundary before admitting commands.
         while let Some(delivery) = pending {
             let r = &delivery.record;
-            let confirmed = match command_policy::delivery_action(current.revision, r.revision) {
-                DeliveryAction::InvalidRevision => return Err("invalid queued revision".into()),
-                DeliveryAction::Gap => return Err("queued event revision gap".into()),
-                DeliveryAction::CheckConfirmation => {
-                    let Some(confirmed) = command_policy::confirm_delivery(
-                        &delivery,
-                        journal.0.events.confirmed(r).await?,
-                    ) else {
-                        if snapshot < r.revision && r.revision < current.revision {
-                            // A concurrent checkpoint may now cover pruned history
-                            // that the snapshot loaded at startup did not cover.
-                            if let Some(newer) = journal.0.states.load().await? {
-                                snapshot = snapshot.max(newer.revision);
+            let persist = async {
+                let confirmed = match command_policy::delivery_action(current.revision, r.revision)
+                {
+                    DeliveryAction::InvalidRevision => return Err("invalid queued revision".into()),
+                    DeliveryAction::Gap => return Err("queued event revision gap".into()),
+                    DeliveryAction::CheckConfirmation => {
+                        let Some(confirmed) = command_policy::confirm_delivery(
+                            &delivery,
+                            journal.0.events.confirmed(r).await?,
+                        ) else {
+                            if snapshot < r.revision && r.revision < current.revision {
+                                // A concurrent checkpoint may now cover pruned history
+                                // that the snapshot loaded at startup did not cover.
+                                if let Some(newer) = journal.0.states.load().await? {
+                                    snapshot = snapshot.max(newer.revision);
+                                }
                             }
-                        }
-                        let covered = crate::recovery_policy::covered_history(
-                            r.revision,
-                            snapshot,
+                            let covered = crate::recovery_policy::covered_history(
+                                r.revision,
+                                snapshot,
+                                current.revision,
+                            );
+                            if covered
+                                && journal
+                                    .0
+                                    .events
+                                    .read(r.revision - 1, r.revision)
+                                    .await?
+                                    .is_empty()
+                                && queue.advance_pruned_history(&delivery).await?
+                            {
+                                return Ok(None);
+                            }
+                            return Err("redelivery does not match a confirmed event".into());
+                        };
+                        confirmed
+                    }
+                    DeliveryAction::Append => {
+                        let event = serde_json::from_str(&r.payload)?;
+                        current.state.apply(event)?;
+                        let confirmed = append::<A>(
+                            &journal,
                             current.revision,
-                        );
-                        if covered
-                            && journal
-                                .0
-                                .events
-                                .read(r.revision - 1, r.revision)
-                                .await?
-                                .is_empty()
-                            && queue.advance_pruned_history(&delivery).await?
-                        {
-                            pending = queue.receive().await?;
-                            continue;
-                        }
-                        return Err("redelivery does not match a confirmed event".into());
-                    };
-                    confirmed
-                }
-                DeliveryAction::Append => {
-                    let event = serde_json::from_str(&r.payload)?;
-                    current.state.apply(event)?;
-                    let confirmed =
-                        append::<A>(&journal, current.revision, &delivery, policy, prune_through)
-                            .await?;
-                    current.revision = r.revision;
-                    confirmed
-                }
+                            &delivery,
+                            policy,
+                            prune_through,
+                        )
+                        .await?;
+                        current.revision = r.revision;
+                        confirmed
+                    }
+                };
+                Ok(Some(confirmed))
             };
-            prune_through = acknowledge(queue.as_ref(), confirmed).await?;
+            let acknowledged = command_policy::after_confirmation(persist, |confirmed| async {
+                match confirmed {
+                    Some(confirmed) => acknowledge(queue.as_ref(), confirmed).await.map(Some),
+                    None => Ok(None),
+                }
+            })
+            .await?;
+            let Some(revision) = acknowledged else {
+                pending = queue.receive().await?;
+                continue;
+            };
+            prune_through = revision;
             activity.send_modify(|progress| {
                 progress.revision = current.revision;
                 progress.confirmed = Some(prune_through);
@@ -225,15 +244,17 @@ async fn run<A: Aggregate + Send + Sync>(
                 .receive()
                 .await?
                 .ok_or("accepted queue record missing")?;
-            let confirmed = append::<A>(
+            let persist = append::<A>(
                 &journal,
                 progress.revision,
                 &delivery,
                 policy,
                 progress.confirmed.unwrap_or(0),
-            )
-            .await?;
-            acknowledge(queue.as_ref(), confirmed).await
+            );
+            command_policy::after_confirmation(persist, |confirmed| {
+                acknowledge(queue.as_ref(), confirmed)
+            })
+            .await
         }
         .await;
         match result {

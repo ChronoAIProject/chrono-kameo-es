@@ -13,36 +13,9 @@ use std::{
 };
 use tokio::sync::OnceCell;
 
-// Redis retains last-generated-id after XTRIM removes the last event.
-const HEAD: &str = r#"
-local last = '0-0'
-if redis.call('EXISTS', KEYS[1]) == 1 then
-    local info = redis.call('XINFO', 'STREAM', KEYS[1])
-    for i = 1, #info, 2 do
-        if info[i] == 'last-generated-id' then last = info[i+1]; break end
-    end
-end
-"#;
-static APPEND: LazyLock<String> = LazyLock::new(|| {
-    use storage_policy::RedisAppend;
-    let effect = |matches, full| match storage_policy::redis_append(matches, full) {
-        RedisAppend::Conflict => "return 0",
-        RedisAppend::Full => "return -1",
-        RedisAppend::Insert => "redis.call('XADD', KEYS[1], ARGV[2], 'payload', ARGV[3]); return 1",
-    };
-    // The head comparison precedes XLEN, so a stale writer observes a conflict
-    // even when the stream is full. Only the Insert leaf issues XADD.
-    let conflict = effect(false, false);
-    let full = effect(true, true);
-    let available = effect(true, false);
-    format!(
-        "{HEAD}
-if last ~= ARGV[1] then {conflict} end
-local bound = tonumber(ARGV[4])
-if bound >= 0 and redis.call('XLEN', KEYS[1]) > bound then {full} end
-{available}"
-    )
-});
+// Redis retains last-generated-id after trimming the last retained event.
+static HEAD: LazyLock<Vec<u8>> = LazyLock::new(|| storage_policy::redis_stream_script(false));
+static APPEND: LazyLock<Vec<u8>> = LazyLock::new(|| storage_policy::redis_stream_script(true));
 
 /// The expected revision matched, but this stream already holds its configured
 /// maximum number of events. The append did not change the stream.
@@ -117,7 +90,7 @@ fn stream_record(entry: &StreamId) -> StoreResult<Record> {
 impl EventStore for RedisEventStore {
     async fn head(&self) -> StoreResult<i64> {
         let id: String = ::redis::cmd("EVAL")
-            .arg(format!("{HEAD}return last"))
+            .arg(HEAD.as_slice())
             .arg(1)
             .arg(&self.key)
             .query_async(&mut self.connection().await?)
@@ -133,7 +106,7 @@ impl EventStore for RedisEventStore {
         // WAITAOF acknowledges writes on this pipeline's physical connection.
         let (status, (local, replicas)): (i64, (u32, u32)) = ::redis::pipe()
             .cmd("EVAL")
-            .arg(APPEND.as_str())
+            .arg(APPEND.as_slice())
             .arg(1)
             .arg(&self.key)
             .arg(format!("{expected}-0"))
@@ -146,12 +119,13 @@ impl EventStore for RedisEventStore {
             .arg(3000)
             .query_async(&mut self.connection().await?)
             .await?;
-        match status {
-            -1 => Err(RedisStreamFull { max_entries }.into()),
-            0 => Ok(false),
-            1 if storage_policy::aof_durable(local, replicas, self.replicas) => Ok(true),
-            1 => Err("Redis AOF acknowledgement unavailable".into()),
-            _ => Err("invalid Redis event append response".into()),
+        use storage_policy::AppendReply;
+        match storage_policy::append_reply(status, local, replicas, self.replicas) {
+            AppendReply::AtCapacity => Err(RedisStreamFull { max_entries }.into()),
+            AppendReply::Conflict => Ok(false),
+            AppendReply::Durable => Ok(true),
+            AppendReply::Unconfirmed => Err("Redis AOF acknowledgement unavailable".into()),
+            AppendReply::Invalid => Err("invalid Redis event append response".into()),
         }
     }
     async fn read(&self, after: i64, through: i64) -> StoreResult<Vec<Record>> {

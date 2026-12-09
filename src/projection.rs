@@ -40,7 +40,7 @@ impl ProjectionStore for MongoProjection {
 pub mod elastic {
     use super::*;
     use crate::recovery_policy::storage_policy::{
-        elastic_receipt, elastic_response, ElasticResponse,
+        elastic_receipt, elastic_response, external_version_query, ElasticResponse,
     };
     use reqwest::{Client, Url};
 
@@ -75,8 +75,7 @@ pub mod elastic {
                 .pop_if_empty()
                 .extend(["_doc", id]);
             url.query_pairs_mut()
-                .append_pair("version", &revision.to_string())
-                .append_pair("version_type", "external");
+                .extend_pairs(external_version_query(&revision.to_string()));
             let response = self.http.put(url.clone()).json(&fields).send().await?;
             let status = response.status();
             match elastic_response(response.url() == &url, status.as_u16()) {

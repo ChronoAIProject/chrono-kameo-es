@@ -223,13 +223,11 @@ fn parse_members(entries: &[&str], local: (&str, PeerId)) -> StoreResult<Members
             return Err("invalid node name".into());
         }
         let peer = peer.parse()?;
-        if members.values().any(|registered| *registered == peer)
-            || members.insert(name.to_owned(), peer).is_some()
-        {
+        if !board_policy::add_member(&mut members, name.to_owned(), peer) {
             return Err("duplicate node name or peer ID".into());
         }
     }
-    if members.get(local.0) != Some(&local.1) {
+    if !board_policy::named_member(&members, &local.0.to_owned(), &local.1) {
         return Err("members must include this node and its current peer ID".into());
     }
     Ok(members)
@@ -267,7 +265,7 @@ async fn route(
     members: &Members,
 ) -> StoreResult<(&'static str, RemoteActorRef<OrderActor>)> {
     if let Some(actor) = find(order_name(id), |peer| {
-        members.values().any(|member| member == peer)
+        board_policy::configured_peer(members, peer)
     })
     .await?
     {

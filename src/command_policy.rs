@@ -1,6 +1,7 @@
 //! Revision decisions used by command execution, replay and checkpoint cleanup.
+use std::future::Future;
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::*;
+use vstd::{future::FutureAdditionalSpecFns, prelude::*};
 
 /// Revision zero denotes an empty stream. A new event must have a positive
 /// representable revision, whether it is folded locally or sent to a store.
@@ -380,4 +381,25 @@ pub(crate) fn checkpoint_revision(plan: &Checkpoint) -> i64 {
 #[cfg_attr(verus_keep_ghost, verus_spec(end => ensures end as int == checkpoint_end(*plan)))]
 pub(crate) fn prune_through(plan: &Checkpoint) -> i64 {
     plan.through
+}
+
+/// Run a dependent operation only after the source confirms its result.
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    requires forall|value: T| first.awaited() && first@ == Ok::<T,E>(value)
+        ==> #[trigger] then.requires((value,)),
+    ensures first.awaited(),
+            match first@ {
+                Err(error) => result == Result::<U, E>::Err(error),
+                Ok(value) => exists|next: N| #[trigger] then.ensures((value,), next)
+                    && next.awaited() && next@ == result,
+            }
+))]
+pub(crate) async fn after_confirmation<F, T, E, C, N, U>(first: F, then: C) -> Result<U, E>
+where
+    F: Future<Output = Result<T, E>>,
+    C: FnOnce(T) -> N,
+    N: Future<Output = Result<U, E>>,
+{
+    let value = first.await?;
+    then(value).await
 }

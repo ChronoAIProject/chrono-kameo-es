@@ -2,7 +2,7 @@
 use super::{
     board_policy::{self, Contribution, Submission},
     collection,
-    ranking_policy::{self, SeasonRange, Stage},
+    ranking_policy::{self, Value},
     valid_name,
 };
 use chrono_kameo_es::{
@@ -10,7 +10,7 @@ use chrono_kameo_es::{
     Aggregate, CommandError, Entity, Journal, StoreResult,
 };
 use mongodb::{
-    bson::{doc, Document},
+    bson::{doc, Bson, Document},
     options::Collation,
     Database,
 };
@@ -31,29 +31,32 @@ pub(super) fn stream_name(season: &str, result: &str) -> String {
     ))
 }
 
-fn season_filter(range: SeasonRange) -> Document {
-    doc! {"_id": {"$gte": key_string(range.lower), "$lt": key_string(range.upper)}}
+impl From<Value> for Bson {
+    fn from(value: Value) -> Self {
+        match value {
+            Value::Text(text) => text.into(),
+            Value::Key(bytes) => key_string(bytes).into(),
+            Value::Int(n) => n.into(),
+            Value::Long(n) => n.into(),
+            Value::One(key, item) => {
+                let mut doc = Document::new();
+                doc.insert(key, Bson::from(*item));
+                doc.into()
+            }
+            Value::Two(first_key, first, second_key, second) => {
+                let mut doc = Document::new();
+                doc.insert(first_key, Bson::from(*first));
+                doc.insert(second_key, Bson::from(*second));
+                doc.into()
+            }
+        }
+    }
 }
 
-fn mongo_stage(stage: Stage) -> Document {
-    match stage {
-        Stage::Season(range) => doc! {"$match": season_filter(range)},
-        Stage::Sum {
-            player,
-            points,
-            total,
-        } => {
-            let mut group = doc! {"_id": player};
-            group.insert(total, doc! {"$sum": {"$toLong": points}});
-            doc! {"$group": group}
-        }
-        Stage::Rank { primary, secondary } => {
-            let mut fields = Document::new();
-            fields.insert(primary.0, primary.1);
-            fields.insert(secondary.0, secondary.1);
-            doc! {"$sort": fields}
-        }
-        Stage::Take(limit) => doc! {"$limit": limit},
+fn document(value: Value) -> Document {
+    match Bson::from(value) {
+        Bson::Document(doc) => doc,
+        _ => unreachable!("ranking stages and season filters are always documents"),
     }
 }
 
@@ -151,7 +154,7 @@ pub(super) async fn top(
     if !valid_name(season) {
         return Err("invalid season".into());
     }
-    let pipeline = ranking_policy::ranking(season.as_bytes(), limit).map(mongo_stage);
+    let pipeline = ranking_policy::ranking(season.as_bytes(), limit).map(document);
     let mut cursor = collection(db, CONTRIBUTIONS)
         .aggregate(pipeline)
         .collation(Collation::builder().locale("simple").build())
@@ -177,9 +180,7 @@ pub(super) async fn rebuild(db: &Database, season: &str) -> StoreResult<usize> {
         return Err("invalid season".into());
     }
     let mut bindings = collection(db, "stateSnapshots")
-        .find(season_filter(ranking_policy::season_bounds(
-            season.as_bytes(),
-        )))
+        .find(document(ranking_policy::season_filter(season.as_bytes())))
         .collation(Collation::builder().locale("simple").build())
         .projection(doc! {"_id": 1})
         .await?;
@@ -304,7 +305,9 @@ mod tests {
         assert_eq!(top(db, "s", 1).await?, expected[..1]);
         assert_eq!(top(db, "s", 100).await?, expected);
 
-        target.delete_many(season_filter("s")?).await?;
+        target
+            .delete_many(document(ranking_policy::season_filter(b"s")))
+            .await?;
         Journal::mongo(db, &stream_name("s", "empty"))?
             .restore::<ScoredResult>()
             .await?;

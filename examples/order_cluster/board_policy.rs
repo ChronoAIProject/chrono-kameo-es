@@ -1,6 +1,10 @@
 //! Decisions used by the cluster's order registry, score streams and public board.
+use std::collections::BTreeMap;
 #[cfg(verus_keep_ghost)]
-use vstd::{prelude::*, string::StringSliceAdditionalSpecFns};
+use vstd::{
+    laws_cmp::obeys_cmp, laws_eq::obeys_concrete_eq, prelude::*,
+    string::StringSliceAdditionalSpecFns,
+};
 
 #[cfg(verus_keep_ghost)]
 verus! {
@@ -119,27 +123,70 @@ pub(crate) fn valid_limit(limit: u32) -> bool {
     (1..=100).contains(&limit)
 }
 
-/// Revision zero creates the board, positive revisions update by compare-and-set.
-pub(crate) enum SettingsWrite {
-    Create(i64),
-    Update(i64),
+/// The BSON field names, comparison operands and update operator of the actual write.
+#[derive(Copy, Clone)]
+pub(crate) enum FilterValue<'a> {
+    Season(&'a str),
+    Revision(i64),
+}
+
+pub(crate) struct SettingsWrite<'a> {
+    pub(crate) filter: [Option<(&'static str, FilterValue<'a>)>; 2],
+    pub(crate) operator: &'static str,
+    pub(crate) fields: [(&'static str, i64); 2],
+    pub(crate) upsert: bool,
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(plan =>
-    ensures
-        plan.is_some() == (0 <= expected < i64::MAX),
-        expected == 0 ==> plan == Some(SettingsWrite::Create(1)),
-        0 < expected < i64::MAX ==> plan == Some(SettingsWrite::Update((expected + 1) as i64))
+    ensures plan.is_some() == (0 <= expected < i64::MAX),
+        plan.is_some() ==> ({
+            let p = plan.unwrap();
+            &&& p.filter[0] == Some(("_id", FilterValue::Season(season)))
+            &&& p.upsert == (expected == 0)
+            &&& p.filter[1].is_none() == p.upsert
+            &&& !p.upsert ==> p.filter[1] == Some(("revision", FilterValue::Revision(expected)))
+            &&& p.operator@ == (if p.upsert { "$setOnInsert"@ } else { "$set"@ })
+            &&& p.fields[0].0@ == "places"@ && p.fields[0].1 == places as int
+            &&& p.fields[1].0@ == "revision"@ && p.fields[1].1 as int == expected as int + 1
+        })
 ))]
-pub(crate) fn settings_write(expected: i64) -> Option<SettingsWrite> {
+pub(crate) fn settings_write(
+    season: &str,
+    expected: i64,
+    places: u32,
+) -> Option<SettingsWrite<'_>> {
     if expected < 0 {
         return None;
     }
     let next = expected.checked_add(1)?;
-    if expected == 0 {
-        Some(SettingsWrite::Create(next))
-    } else {
-        Some(SettingsWrite::Update(next))
+    let create = expected == 0;
+    Some(SettingsWrite {
+        filter: [
+            Some(("_id", FilterValue::Season(season))),
+            if create {
+                None
+            } else {
+                Some(("revision", FilterValue::Revision(expected)))
+            },
+        ],
+        operator: if create { "$setOnInsert" } else { "$set" },
+        fields: [("places", places as i64), ("revision", next)],
+        upsert: create,
+    })
+}
+
+impl SettingsWrite<'_> {
+    #[cfg_attr(verus_keep_ghost, verus_spec(revision =>
+        ensures revision.is_some() == (if self.upsert { inserted } else { matched == 1 }),
+                revision.is_some() ==> revision.unwrap() == self.fields[1].1
+    ))]
+    pub(crate) fn acknowledged(&self, inserted: bool, matched: u64) -> Option<i64> {
+        let accepted = if self.upsert { inserted } else { matched == 1 };
+        if accepted {
+            Some(self.fields[1].1)
+        } else {
+            None
+        }
     }
 }
 
@@ -320,5 +367,63 @@ impl<T> Owners<T> {
         }
         let (member, _) = self.best?;
         Some(member)
+    }
+}
+
+/// Search the same ordered membership used for rendezvous and cached-actor admission.
+/// The key ordering and peer equality are provided by String and libp2p PeerId.
+#[cfg_attr(verus_keep_ghost, verus_spec(found =>
+    requires obeys_cmp::<K>(), obeys_concrete_eq::<P>(),
+    ensures found == members@.values().contains(*peer)
+))]
+pub(crate) fn configured_peer<K: Ord, P: Eq>(members: &BTreeMap<K, P>, peer: &P) -> bool {
+    #[cfg(verus_keep_ghost)]
+    proof! { reveal(obeys_concrete_eq); }
+    let mut peers = members.values();
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant obeys_concrete_eq::<P>(), 0 <= peers@.0 <= peers@.1.len(),
+            peers@.1.to_set() == members@.values(),
+            forall|j: int| 0 <= j < peers@.0 ==> #[trigger] peers@.1[j] != *peer,
+        decreases peers@.1.len() - peers@.0
+    ))]
+    loop {
+        let Some(next) = peers.next() else {
+            return false;
+        };
+        #[cfg(verus_keep_ghost)]
+        proof! { reveal(obeys_concrete_eq); assert(peers@.1[peers@.0 - 1] == *next); }
+        if *next == *peer {
+            #[cfg(verus_keep_ghost)]
+            proof! { assert(peers@.1.contains(*peer)); }
+            return true;
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(added =>
+    requires obeys_cmp::<K>(), obeys_concrete_eq::<P>(),
+    ensures added == (!old(members)@.contains_key(name) && !old(members)@.values().contains(peer)),
+            old(members)@.is_injective() ==> members@.is_injective(),
+            added ==> members@ == old(members)@.insert(name, peer),
+            !added ==> members@ == old(members)@
+))]
+pub(crate) fn add_member<K: Ord, P: Eq>(members: &mut BTreeMap<K, P>, name: K, peer: P) -> bool {
+    if members.contains_key(&name) || configured_peer(members, &peer) {
+        return false;
+    }
+    members.insert(name, peer);
+    true
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(allowed =>
+    requires obeys_cmp::<K>(), obeys_concrete_eq::<P>(),
+    ensures allowed == (members@.contains_key(*name) && members@[*name] == *peer)
+))]
+pub(crate) fn named_member<K: Ord, P: Eq>(members: &BTreeMap<K, P>, name: &K, peer: &P) -> bool {
+    #[cfg(verus_keep_ghost)]
+    proof! { reveal(obeys_concrete_eq); }
+    match members.get(name) {
+        Some(registered) => registered == peer,
+        None => false,
     }
 }

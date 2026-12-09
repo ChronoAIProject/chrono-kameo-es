@@ -99,28 +99,20 @@ impl WriteQueue for RedisQueue {
         let Some(front) = self.receive().await? else {
             return Err("Redis queue receipt missing".into());
         };
-        if !storage_policy::receipt_matches_front(
-            front.record == delivery.record,
-            front.receipt == delivery.receipt,
-        ) {
+        if !storage_policy::pending_matches(Some(&front), delivery) {
             return Err("Redis queue acknowledgement mismatch".into());
         }
-        let delete_front = r#"
-local front = redis.call('XRANGE',KEYS[1],'-','+','COUNT',1)
-if #front == 0 or front[1][1] ~= ARGV[1] then return 0 end
-return redis.call('XDEL',KEYS[1],ARGV[1])"#;
-        if self
+        let removed = self
             .persist::<u64>(
                 ::redis::pipe()
                     .cmd("EVAL")
-                    .arg(delete_front)
+                    .arg(storage_policy::delete_front_script())
                     .arg(1)
                     .arg(&self.key)
                     .arg(&front.receipt),
             )
-            .await?
-            != 1
-        {
+            .await?;
+        if !storage_policy::removed_one(removed) {
             return Err("Redis queue receipt missing".into());
         }
         Ok(())

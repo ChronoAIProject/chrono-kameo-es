@@ -93,6 +93,21 @@ pub(crate) fn valid_wait(wait_ms: u64) -> bool {
     wait_ms > 0 && wait_ms <= 5_000
 }
 
+/// Keep the previous inbox until the replacement has an acknowledged subscription.
+#[cfg_attr(verus_keep_ghost, verus_spec(reply =>
+    ensures match outcome {
+        Ok(new) => reply.is_ok() && *subscription == Some(new),
+        Err(err) => reply == Result::<(), E>::Err(err) && *subscription == *old(subscription),
+    }
+))]
+pub(crate) fn finish_subscribe<C, E>(
+    subscription: &mut Option<C>,
+    outcome: Result<C, E>,
+) -> Result<(), E> {
+    *subscription = Some(outcome?);
+    Ok(())
+}
+
 /// Apply Tokio's timeout / stream-closed / delivered result to the receiver.
 /// Closed streams must be removed before the next command can reuse them.
 #[cfg_attr(verus_keep_ghost, verus_spec(reply =>

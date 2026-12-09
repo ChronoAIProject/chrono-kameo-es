@@ -34,17 +34,17 @@ impl Broadcast {
         season: &str,
     ) -> StoreResult<()> {
         let channel = channel(season)?;
-        let subscription = tokio::time::timeout(Duration::from_secs(3), async {
+        let opening = tokio::time::timeout(Duration::from_secs(3), async {
             let mut subscription = client.get_async_pubsub().await?;
             subscription.subscribe(channel).await?;
             redis::RedisResult::Ok(subscription)
         })
         .await
-        .map_err(|_| "timed out opening broadcast subscription")??;
-        // Preserve the old receiver, including any queued messages, until Redis
-        // acknowledges the replacement subscription.
-        self.subscription = Some(subscription);
-        Ok(())
+        .map_err(|_| "timed out opening broadcast subscription")?;
+        Ok(super::live_policy::finish_subscribe(
+            &mut self.subscription,
+            opening,
+        )?)
     }
 
     pub(super) fn disconnect(&mut self) {

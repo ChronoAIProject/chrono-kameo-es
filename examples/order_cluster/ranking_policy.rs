@@ -168,51 +168,94 @@ pub(crate) fn season_bounds(season: &[u8]) -> SeasonRange {
     }
 }
 
-pub(crate) enum Stage {
-    Season(SeasonRange),
-    Sum {
-        player: &'static str,
-        points: &'static str,
-        total: &'static str,
-    },
-    Rank {
-        primary: (&'static str, i32),
-        secondary: (&'static str, i32),
-    },
-    Take(i64),
+/// The shapes used by this query. Object fields are ordered, as required by
+/// MongoDB's sort stage. The driver adapter only converts these BSON primitives.
+pub(crate) enum Value {
+    Text(&'static str),
+    Key(Vec<u8>),
+    Int(i32),
+    Long(i64),
+    One(&'static str, Box<Value>),
+    Two(&'static str, Box<Value>, &'static str, Box<Value>),
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+    impl Value {
+        pub(crate) open spec fn fields(self) -> Seq<(Seq<char>, Value)> {
+            match self {
+                Value::One(key, v) => seq![(key@, *v)],
+                Value::Two(k, v, k2, v2) => seq![(k@, *v), (k2@, *v2)],
+                _ => Seq::empty(),
+            }
+        }
+    }
+    pub(crate) open spec fn in_season(doc: Value, season: Seq<u8>) -> bool {
+        let id = doc.fields();
+        let bounds = id[0].1.fields();
+        &&& id.len() == 1 && id[0].0 == "_id"@
+        &&& bounds.len() == 2 && bounds[0].0 == "$gte"@ && bounds[1].0 == "$lt"@
+        &&& match bounds[0].1 {
+            Value::Key(bytes) => bytes@ == prefix(season).push(47u8),
+            _ => false,
+        }
+        &&& match bounds[1].1 {
+            Value::Key(bytes) => bytes@ == prefix(season).push(48u8),
+            _ => false,
+        }
+    }
+    pub(crate) open spec fn grouped(doc: Value) -> bool {
+        let group = doc.fields();
+        let sum = group[1].1.fields();
+        let long = sum[0].1.fields();
+        &&& group.len() == 2 && group[0] == ("_id"@, Value::Text("$player"))
+        &&& group[1].0 == "total"@
+        &&& sum.len() == 1 && sum[0].0 == "$sum"@
+        &&& long == seq![("$toLong"@, Value::Text("$points"))]
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(doc => ensures in_season(doc, season@)))]
+pub(crate) fn season_filter(season: &[u8]) -> Value {
+    let range = season_bounds(season);
+    let bounds = Value::Two(
+        "$gte",
+        Box::new(Value::Key(range.lower)),
+        "$lt",
+        Box::new(Value::Key(range.upper)),
+    );
+    Value::One("_id", Box::new(bounds))
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(plan =>
     ensures
-        match plan[0] {
-            Stage::Season(range) => range.lower@ == prefix(season@).push(47u8)
-                && range.upper@ == prefix(season@).push(48u8),
-            _ => false,
-        },
-        match plan[1] {
-            Stage::Sum { player, points, total } => player@ == "$player"@ &&
-                points@ == "$points"@ && total@ == "total"@,
-            _ => false,
-        },
-        match plan[2] {
-            Stage::Rank { primary, secondary } => primary.0@ == "total"@ && primary.1 == -1 &&
-                secondary.0@ == "_id"@ && secondary.1 == 1,
-            _ => false,
-        },
-        plan[3] == Stage::Take(limit as i64)
+        plan[0].fields().len() == 1 && plan[0].fields()[0].0 == "$match"@ &&
+            in_season(plan[0].fields()[0].1, season@),
+        plan[1].fields().len() == 1 && plan[1].fields()[0].0 == "$group"@ &&
+            grouped(plan[1].fields()[0].1),
+        plan[2].fields().len() == 1 && plan[2].fields()[0].0 == "$sort"@ &&
+            plan[2].fields()[0].1.fields() == seq![("total"@, Value::Int(-1i32)), ("_id"@, Value::Int(1i32))],
+        plan[3].fields() == seq![("$limit"@, Value::Long(limit as i64))]
 ))]
-pub(crate) fn ranking(season: &[u8], limit: u32) -> [Stage; 4] {
+pub(crate) fn ranking(season: &[u8], limit: u32) -> [Value; 4] {
+    let points = Value::One("$toLong", Box::new(Value::Text("$points")));
+    let total = Value::One("$sum", Box::new(points));
+    let group = Value::Two(
+        "_id",
+        Box::new(Value::Text("$player")),
+        "total",
+        Box::new(total),
+    );
+    let sort = Value::Two(
+        "total",
+        Box::new(Value::Int(-1)),
+        "_id",
+        Box::new(Value::Int(1)),
+    );
     [
-        Stage::Season(season_bounds(season)),
-        Stage::Sum {
-            player: "$player",
-            points: "$points",
-            total: "total",
-        },
-        Stage::Rank {
-            primary: ("total", -1),
-            secondary: ("_id", 1),
-        },
-        Stage::Take(limit as i64),
+        Value::One("$match", Box::new(season_filter(season))),
+        Value::One("$group", Box::new(group)),
+        Value::One("$sort", Box::new(sort)),
+        Value::One("$limit", Box::new(Value::Long(limit as i64))),
     ]
 }
