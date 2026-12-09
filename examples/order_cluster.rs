@@ -7,6 +7,8 @@ mod benchmark;
 mod board_policy;
 #[path = "order_cluster/broadcast.rs"]
 mod broadcast;
+#[path = "order_cluster/cards.rs"]
+mod cards;
 #[path = "order_cluster/demo.rs"]
 mod demo;
 #[path = "order_cluster/leaderboard.rs"]
@@ -29,6 +31,13 @@ mod ranking_policy;
 mod realtime;
 #[path = "order_cluster/tournament.rs"]
 mod tournament;
+
+#[path = "order_cluster/venue.rs"]
+mod venue;
+#[path = "order_cluster/watchlist.rs"]
+mod watchlist;
+#[path = "order_cluster/watchlist_policy.rs"]
+mod watchlist_policy;
 
 use chrono_kameo_es::{CommandError, Entity, Journal, StoreResult};
 use futures::TryStreamExt;
@@ -54,6 +63,7 @@ use std::{
     io::{self, BufRead, Write},
     time::Duration,
 };
+use tournament::{View, Viewer};
 
 #[derive(Actor, RemoteActor)]
 struct OrderActor(Entity<Order>);
@@ -333,8 +343,29 @@ async fn show_top(database: &Database, season: &str, limit: &str) -> StoreResult
 }
 
 async fn run(name: &str, peer: PeerId, database: Database) -> StoreResult<()> {
+    let viewer = Viewer::spawn(Viewer::new(peer, database.clone()));
+    let result = serve(name, peer, &database, &viewer).await;
+    let flushed = view_reply(&viewer, View::Flush).await;
+    viewer.stop_gracefully().await?;
+    viewer.wait_for_shutdown_result().await?;
+    result?;
+    flushed.map(drop)
+}
+
+async fn view_reply(viewer: &ActorRef<Viewer>, request: View) -> StoreResult<String> {
+    Ok(viewer.ask(request).await.map_err(|error| match error {
+        kameo::error::SendError::HandlerError(message) => message,
+        error => error.to_string(),
+    })?)
+}
+
+async fn serve(
+    name: &str,
+    peer: PeerId,
+    database: &Database,
+    viewer: &ActorRef<Viewer>,
+) -> StoreResult<()> {
     let mut members = Members::from([(name.to_owned(), peer)]);
-    let mut viewer = tournament::Viewer::new(peer);
     let mut audience = realtime::Audience::default();
     for line in io::stdin().lock().lines() {
         let line = line?;
@@ -352,38 +383,44 @@ async fn run(name: &str, peer: PeerId, database: Database) -> StoreResult<()> {
                 Ok(())
             }
             ["set-board", season, expected, places] => async {
-                let revision = tournament::set_board(&database, season, expected.parse()?, places.parse()?).await?;
+                let revision = tournament::set_board(database, season, expected.parse()?, places.parse()?).await?;
                 println!("settings={revision}");
                 Ok(())
             }.await,
-            ["settings", season] => tournament::settings(&database, season).await
+            ["settings", season] => tournament::settings(database, season).await
                 .map(|(rev, places)| println!("settings={rev} places={places}")),
-            ["follow", season] => viewer.follow(season).map(|()| println!("following={season}")),
-            ["board"] => viewer.board(&database).await,
-            ["flush-views"] => viewer.flush().await.map(|()| println!("views flushed")),
+            ["follow", season] => view_reply(viewer, View::Follow((*season).into())).await.map(|line| println!("{line}")),
+            ["bookmark", user] => view_reply(viewer, View::Bookmark((*user).into())).await.map(|line| println!("{line}")),
+            ["resume", user] => view_reply(viewer, View::Resume((*user).into())).await.map(|line| println!("{line}")),
+            ["pin-result", user, result] => view_reply(viewer, View::Pin((*user).into(), (*result).into())).await.map(|line| println!("{line}")),
+            ["unpin-result", user, result] => view_reply(viewer, View::Unpin((*user).into(), (*result).into())).await.map(|line| println!("{line}")),
+            ["pins", user] => view_reply(viewer, View::Pins((*user).into())).await.map(|line| println!("{line}")),
+            ["card", result] => view_reply(viewer, View::Card((*result).into())).await.map(|line| println!("{line}")),
+            ["board"] => view_reply(viewer, View::Board).await.map(|line| println!("{line}")),
+            ["flush-views"] => view_reply(viewer, View::Flush).await.map(|line| println!("{line}")),
             ["views", writer] => async {
-                let count = tournament::committed_views(&database, writer.parse()?).await?;
+                let count = tournament::committed_views(database, writer.parse()?).await?;
                 println!("committed views={count}");
                 Ok(())
             }.await,
-            ["subscribe" | "unsubscribe" | "receive" | "notice" | "heartbeat" | "online", ..] => audience.execute(&fields).await,
-            ["bench-phase", args @ ..] => bench_worker::run(&database, &members, args).await,
+            ["subscribe" | "unsubscribe" | "receive" | "notice" | "heartbeat" | "online" | "set-live" | "live", ..] => audience.execute(database.name(), &fields).await,
+            ["bench-phase", args @ ..] => bench_worker::run(database, &members, args).await,
             ["score", season, result, player, points] => {
                 submit_score(season, result, player, points, &members).await
             }
-            ["top", season, limit] => show_top(&database, season, limit).await,
-            ["rebuild", season] => leaderboard::rebuild(&database, season)
+            ["top", season, limit] => show_top(database, season, limit).await,
+            ["rebuild", season] => leaderboard::rebuild(database, season)
                 .await
                 .map(|count| println!("rebuilt={count}")),
             ["ship", id] if valid_name(id) => ship(id, &members).await,
-            ["revision", id] if valid_name(id) => match journal(&database, id) {
+            ["revision", id] if valid_name(id) => match journal(database, id) {
                 Ok(journal) => journal.restore::<Order>().await.map(|(order, _)| {
                     println!("revision={}", order.revision);
                 }),
                 Err(error) => Err(error),
             },
             _ => {
-                Err("use members name=peer-id ..., owner ID, ship ID, revision ID, score SEASON RESULT PLAYER POINTS, top SEASON N, rebuild SEASON, set-board SEASON EXPECTED_REVISION PLACES, settings SEASON, follow SEASON, board, flush-views, views PEER_ID, or quit".into())
+                Err("use members name=peer-id ..., owner ID, ship ID, revision ID, score SEASON RESULT PLAYER POINTS, top SEASON N, rebuild SEASON, set-board SEASON EXPECTED_REVISION PLACES, settings SEASON, follow SEASON, bookmark ACCOUNT, resume ACCOUNT, pin-result ACCOUNT RESULT, unpin-result ACCOUNT RESULT, pins ACCOUNT, live SEASON, set-live SEASON STATE, card RESULT, board, flush-views, views PEER_ID, or quit".into())
             }
         };
         if let Err(error) = result {
@@ -391,7 +428,7 @@ async fn run(name: &str, peer: PeerId, database: Database) -> StoreResult<()> {
         }
         io::stdout().flush()?;
     }
-    viewer.flush().await
+    Ok(())
 }
 
 #[tokio::main]

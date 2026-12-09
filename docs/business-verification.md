@@ -37,6 +37,9 @@ Cargo 和 Verus 编译同一份 Rust 业务实现。普通构建调用生产函�
 | redis-live-audience 1 | `subscribe` 完成后才安装连接，`next` 使用 `valid_wait` 和 `finish_receive`。收到消息保留连接，读取期限到达保留订阅，流关闭则清空订阅。 | Redis Pub/Sub 的季节频道、断线空窗与重新订阅由 `replacement_discards_old_inbox_and_only_delivers_live_messages` 以及 `realtime_delivers_to_both_subscribers_and_expires_presence` 检验。 |
 | 2 | `heartbeat`、`audience` 使用按赛季命名的有序集合，并检查租期。`presence_contract` 在同一组有序操作上证明过期会话清除、同名续期去重、计数等于成员数、键到期日等于最晚租期。宏将这组操作展开成生产 Lua 和 Verus 状态转换。 | 脚本假定一次 EVAL 观察一个服务器时间，毫秒到期值可由 Redis 分数精确表示，赛季键由该协议独占。Redis 的 TIME、ZADD、区间删除和 PEXPIREAT 由 `sessions_renew_across_connections_and_expire_independently` 检验，包括同一会话续期、缩短最长租期和最终回收。 |
 | 3 | 广播、在线与计分通过各自的存储入口执行。直播演练等待每条样本的两个读者并使用共享的百分位索引。 | `unavailable_redis_still_allows_durable_scores_and_rankings` 验证真实连接错误不会阻断 MongoDB 计分。三节点实时演练核对每次实际投递。[观众流程与测量范围](realtime-audience.md) |
+| 4、5 | `follow` 仅接受合法赛季并更新本地选择。`audience_id` 证明书签和缓存键中的账号、赛季或场次标识符合命名规则且各占用至多 128 字节。`submission` 和 `record` 保证同一赛果的业务决定具有不可变语义。 | `bookmark_and_card_expire_on_different_clocks` 检验书签读不续期、卡片读续期、闲置回收和从 MongoDB 重建。三节点演练核对覆盖书签、跨节点冷读与热读，Redis 断链测试核对正式赛果仍可读。 |
+| 6 | `watchlist_policy` 将同一组列表步骤生成实际 EVAL 脚本和证明模型。验证加入后置顶、其余顺序、去重、五项上限、返回值和过期时间。标识由生产路径的 `audience_id` 限长。 | 假设 Redis 原子运行脚本，并按原生命令语义维护列表和 TTL。八个写者同时操作同一真实列表，验收次序、容量、用户隔离、删除及过期。 |
+| 7 | `phase_lease` 只为三种有效状态给出固定的 120 秒写入租期。生产写入执行单条 SET EX，读路径执行 GET。 | Redis 原子写入与过期属于服务合同。测试使用独立连接读取最近的状态、核对读取不延长到期时间、失效和重新发布。断开广播的节点也通过普通查询取得现场状态。 |
 
 [订单域规则](../examples/support/order.rs) · [订单派发](../examples/support/business_policy.rs) · [赛事和榜单](../examples/order_cluster/board_policy.rs) · [观众与压测](../examples/order_cluster/live_policy.rs) · [排名查询与标识](../examples/order_cluster/ranking_policy.rs) · [在线租期语义](../examples/order_cluster/lease_policy.rs) · [三节点合约](../examples/order_cluster/regressions.rs)
 

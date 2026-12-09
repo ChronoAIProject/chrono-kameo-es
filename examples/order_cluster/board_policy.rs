@@ -48,6 +48,14 @@ pub(crate) fn valid_name(name: &[u8]) -> bool {
     !name.is_empty()
 }
 
+/// Redis bookmarks and card keys carry a bounded identifier for each component.
+#[cfg_attr(verus_keep_ghost, verus_spec(valid =>
+    ensures valid == (name.len() <= 128 && valid_name_bytes(name@))
+))]
+pub(crate) fn audience_id(name: &[u8]) -> bool {
+    name.len() <= 128 && valid_name(name)
+}
+
 /// Binary collation for leaderboard ties.
 #[cfg_attr(verus_keep_ghost, verus_spec(less => ensures less == lex_lt(left, right)))]
 pub(crate) fn bytes_before(left: &[u8], right: &[u8]) -> bool {

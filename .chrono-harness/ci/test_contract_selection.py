@@ -26,6 +26,28 @@ CONTRACT_PATHS = ["src/mongo.rs", "src/queue/kafka.rs", "src/projection.rs", "Ca
 SKIP_PATHS = ["README.md", ".chrono-harness/pr-policy.json", ".github/workflows/file-checks.yml"]
 
 
+class ExampleTests(unittest.TestCase):
+    def test_all_cargo_examples_need_four_resolvable_routes(self):
+        target = {"name": "order", "kind": ["example"], "test": True}
+        metadata = {"packages": [{"targets": [target]}]}
+        routes = {"order": {"proof": ["order.rs"], "load": ["pressure"], "growth": ["size"], "recovery": ["restart"]}}
+        filemap = {"files": [{"path": "order.rs", "verification": {
+            "role": "program", "roots": [{"operation": "verify.business"}]
+        }}], "execution_plans": {selector.CONTRACT: {"operations": ["verify.business"]}}}
+        def check(rows):
+            selector.check_examples(metadata, rows, filemap, lambda name: {"pressure", "size", "restart"})
+        check(routes)
+        for field in routes["order"]:
+            for value in ([], ["missing"]):
+                with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+                    check({"order": dict(routes["order"], **{field: value})})
+        with self.assertRaisesRegex(ValueError, "missing="):
+            check({})
+        target["test"] = False
+        with self.assertRaisesRegex(ValueError, "test harness"):
+            check(routes)
+
+
 class SelectionTests(unittest.TestCase):
     def setUp(self):
         paths = [*CONTRACT_PATHS, *SKIP_PATHS, selector.CONFIG, FILEMAP, PROJECTS]

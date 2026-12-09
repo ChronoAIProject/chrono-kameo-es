@@ -82,7 +82,11 @@
       "acceptance": [
         "Publishing after subscription acknowledgement delivers the same message to both listening nodes in that season. An offline subscriber misses announcements, and explicit resubscription resumes new delivery. Waiting has a finite deadline.",
         "Redis server time controls session leases. Concurrent heartbeats renew one member per session per season, expired members are excluded, and the final lease reclaims the key.",
-        "An unreachable Redis produces a command error while scoring and ranked reads still succeed. The local launcher verifies fan-out to two readers per sample and reports throughput and per-broadcast latency percentiles."
+        "An unreachable Redis produces a command error while scoring and ranked reads still succeed. The local launcher verifies fan-out to two readers per sample and reports throughput and per-broadcast latency percentiles.",
+        "A local viewer actor follows one season per terminal. Saving the selection overwrites one expiring bookmark per account and database. Another peer can resume the latest save. A missing bookmark leaves the local selection intact.",
+        "Opening a published immutable result card reads MongoDB on a cold miss and shares the card across peers. Each cache hit renews its idle TTL atomically. Cold cards expire, unpublished results are not cached, and a Redis outage still permits reading published cards from MongoDB.",
+        "Each account pins at most five distinct season/result references. Pinning moves an item to the front and renews a 24-hour idle lease. Listing or removing never renews it. Concurrent requests serialize in Redis.",
+        "Staff publish warmup, running or paused for a season. Any node reads the latest status even after missing a broadcast. Each update has a 120-second lease, reads do not renew it, expiry reports unknown and a connection failure is visible."
       ],
       "evidence": [
         "https://github.com/ChronoAIProject/chrono-kameo-es/issues/59"
@@ -100,7 +104,61 @@
       "evidence": [
         "https://github.com/ChronoAIProject/chrono-kameo-es/issues/65"
       ]
+    },
+    {
+      "id": "chrono-kameo-es/all-example-acceptance",
+      "title": "Exercise every Cargo example before delivery",
+      "behavior": "Each example registers production Verus proof inputs, a repeatable growth assessment, a measured workload and a fault/recovery contract. Verify the formal model and run the service contracts on the candidate and on main.",
+      "acceptance": [
+        "The acceptance registry covers every Cargo example target with its test harness enabled. Named tests exist in that compiled target.",
+        "The registered Verus operation checks the production policies under documented assumptions.",
+        "Measure logical cardinality or storage bytes at stated inputs, verify bounded workloads, check post-failure state and record reproducible timing conditions."
+      ]
     }
   ],
-  "deliveries": []
+  "deliveries": [],
+  "example_acceptance": {
+    "order": {
+      "proof": [
+        "examples/support/business_policy.rs",
+        "examples/support/order.rs"
+      ],
+      "growth": [
+        "acceptance::order_load_growth_and_restart"
+      ],
+      "load": [
+        "acceptance::order_load_growth_and_restart"
+      ],
+      "recovery": [
+        "tests::reconcile_restarts_and_rebuilds_committed_orders",
+        "acceptance::order_load_growth_and_restart"
+      ]
+    },
+    "order_cluster": {
+      "proof": [
+        "examples/order_cluster/board_policy.rs",
+        "examples/order_cluster/ranking_policy.rs",
+        "examples/order_cluster/lease_policy.rs",
+        "examples/order_cluster/live_policy.rs",
+        "examples/order_cluster/watchlist_policy.rs"
+      ],
+      "growth": [
+        "cards::tests::bookmark_and_card_expire_on_different_clocks",
+        "regressions::realtime_delivers_to_both_subscribers_and_expires_presence",
+        "watchlist::tests::atomic_pins_are_bounded_ordered_and_expire",
+        "venue::tests::rejoining_reads_the_latest_phase_until_staff_updates_expire"
+      ],
+      "load": [
+        "regressions::benchmark_checks_concurrent_scores_duplicates_and_reads",
+        "regressions::realtime_delivers_to_both_subscribers_and_expires_presence",
+        "watchlist::tests::atomic_pins_are_bounded_ordered_and_expire"
+      ],
+      "recovery": [
+        "regressions::cluster_faults",
+        "regressions::leaderboard_survives_score_host_exit",
+        "regressions::unavailable_redis_still_allows_durable_scores_and_rankings",
+        "venue::tests::rejoining_reads_the_latest_phase_until_staff_updates_expire"
+      ]
+    }
+  }
 }

@@ -1,9 +1,12 @@
 //! The public board shares season settings, while each terminal owns its viewing session.
 use super::{
     board_policy::{self, FilterValue, SettingsWrite},
-    collection, leaderboard, valid_name,
+    cards, collection, leaderboard,
+    realtime::CommandConnection,
+    valid_name, watchlist,
 };
 use chrono_kameo_es::{Aggregate, Entity, Journal, StoreResult};
+use kameo::prelude::*;
 use libp2p::PeerId;
 use mongodb::{
     bson::{doc, Bson, Document},
@@ -94,50 +97,107 @@ pub(super) async fn committed_views(db: &Database, peer: PeerId) -> StoreResult<
     Ok(view_journal(db, peer)?.restore::<Views>().await?.0.state.0)
 }
 
+pub(super) enum View {
+    Follow(String),
+    Bookmark(String),
+    Resume(String),
+    Card(String),
+    Pin(String, String),
+    Unpin(String, String),
+    Pins(String),
+    Board,
+    Flush,
+}
+
+#[derive(Actor)]
 pub(super) struct Viewer {
+    database: Database,
+    redis: CommandConnection,
     peer: PeerId,
     season: Option<String>,
     writer: Option<Entity<Views>>,
 }
 
 impl Viewer {
-    pub(super) fn new(peer: PeerId) -> Self {
+    pub(super) fn new(peer: PeerId, database: Database) -> Self {
         Self {
+            database,
+            redis: CommandConnection::default(),
             peer,
             season: None,
             writer: None,
         }
     }
 
-    pub(super) fn follow(&mut self, season: &str) -> StoreResult<()> {
+    async fn execute(&mut self, view: View) -> StoreResult<String> {
+        match view {
+            View::Follow(season) => {
+                self.follow(&season)?;
+                Ok(format!("following={season}"))
+            }
+            View::Bookmark(user) => {
+                let season = board_policy::followed_season(&self.season)?;
+                cards::save(&mut self.redis, self.database.name(), &user, season).await?;
+                Ok(format!("saved={season}"))
+            }
+            View::Resume(user) => {
+                let season = cards::resume(&mut self.redis, self.database.name(), &user).await?;
+                self.follow(&season)?;
+                Ok(format!("following={season}"))
+            }
+            View::Card(result) => {
+                let season = board_policy::followed_season(&self.season)?;
+                cards::read(&mut self.redis, &self.database, season, &result).await
+            }
+            View::Pin(user, result) => self.edit_pin(&user, &result, true).await,
+            View::Unpin(user, result) => self.edit_pin(&user, &result, false).await,
+            View::Pins(user) => watchlist::list(&mut self.redis, self.database.name(), &user).await,
+            View::Board => self.board().await,
+            View::Flush => self.flush().await.map(|()| "views flushed".into()),
+        }
+    }
+
+    async fn edit_pin(&mut self, user: &str, result: &str, pin: bool) -> StoreResult<String> {
+        let season = board_policy::followed_season(&self.season)?;
+        watchlist::edit(
+            &mut self.redis,
+            self.database.name(),
+            user,
+            season,
+            result,
+            pin,
+        )
+        .await
+    }
+
+    fn follow(&mut self, season: &str) -> StoreResult<()> {
         if !board_policy::follow(&mut self.season, season) {
             return Err("invalid season".into());
         }
         Ok(())
     }
 
-    pub(super) async fn board(&mut self, db: &Database) -> StoreResult<()> {
+    async fn board(&mut self) -> StoreResult<String> {
         let season = board_policy::followed_season(&self.season)?;
-        let (revision, places) = settings(db, season).await?;
-        let rows = leaderboard::top(db, season, places).await?;
+        let (revision, places) = settings(&self.database, season).await?;
+        let rows = leaderboard::top(&self.database, season, places).await?;
         let rows = serde_json::to_string(&rows)?;
-        let meter = match self.count_view(db).await {
+        let meter = match self.count_view().await {
             Ok(_) => "queued",
             Err(error) => {
                 eprintln!("view count unavailable: {error}");
                 "unavailable"
             }
         };
-        println!("board={rows} settings={revision} view={meter}");
-        Ok(())
+        Ok(format!("board={rows} settings={revision} view={meter}"))
     }
 
-    async fn count_view(&mut self, db: &Database) -> StoreResult<i64> {
+    async fn count_view(&mut self) -> StoreResult<i64> {
         // A fresh peer identity per process gives every writer its own event stream.
         if self.writer.is_none() {
             self.writer = Some(
                 Entity::write_behind(
-                    view_journal(db, self.peer)?,
+                    view_journal(&self.database, self.peer)?,
                     NonZeroUsize::new(32).unwrap(),
                     false,
                 )
@@ -150,11 +210,19 @@ impl Viewer {
             .await?)
     }
 
-    pub(super) async fn flush(&self) -> StoreResult<()> {
+    async fn flush(&self) -> StoreResult<()> {
         if let Some(writer) = &self.writer {
             writer.flush().await?;
         }
         Ok(())
+    }
+}
+
+impl Message<View> for Viewer {
+    type Reply = Result<String, String>;
+
+    async fn handle(&mut self, view: View, _: &mut Context<Self, Self::Reply>) -> Self::Reply {
+        self.execute(view).await.map_err(|error| error.to_string())
     }
 }
 

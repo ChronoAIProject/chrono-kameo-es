@@ -224,5 +224,57 @@ def main(report_path):
     return 0
 
 
+def check_examples(metadata, registry, filemap, list_tests):
+    targets = unique_index(
+        ((target["name"], target) for package in metadata["packages"]
+         for target in package["targets"] if "example" in target["kind"]), "Cargo example"
+    )
+    if set(registry) != set(targets):
+        raise ValueError(f"example registration differs from Cargo: missing={sorted(targets.keys() - registry.keys())}, "
+                         f"obsolete={sorted(registry.keys() - targets.keys())}")
+    plan = filemap["execution_plans"][CONTRACT]["operations"]
+    proofs = {
+        row["path"] for row in filemap["files"]
+        if row.get("verification", {}).get("role") == "program"
+        and any(root["operation"] == "verify.business" and root["operation"] in plan
+                for root in row["verification"]["roots"])
+    }
+    for name, target in targets.items():
+        routes = registry[name]
+        if not target["test"] or set(routes) != {"proof", "load", "growth", "recovery"}:
+            raise ValueError(f"{name}: require enabled test harness and proof/load/growth/recovery routes")
+        tests = list_tests(name)
+        for category, names in routes.items():
+            if not isinstance(names, list) or not names or not all(isinstance(item, str) for item in names):
+                raise ValueError(f"{name}: empty or invalid {category} registration")
+            available = proofs if category == "proof" else tests
+            missing = set(names) - available
+            if missing:
+                raise ValueError(f"{name}: unknown {category} inputs {sorted(missing)}")
+
+
+def example_registration():
+    metadata = json.loads(subprocess.check_output(
+        ["cargo", "metadata", "--no-deps", "--format-version=1", "--locked"]
+    ))
+    registry = json.loads(Path("spec/catalog.json").read_bytes())["example_acceptance"]
+    filemap = json.loads(Path(".chrono-harness/FILEMAP.json").read_bytes())
+
+    def list_tests(name):
+        output = subprocess.check_output(
+            ["cargo", "test", "--locked", "--all-features", "--example", name, "--", "--list"],
+            text=True,
+        )
+        return {line.removesuffix(": test") for line in output.splitlines() if line.endswith(": test")}
+
+    check_examples(metadata, registry, filemap, list_tests)
+    print("Validated acceptance routes for " + ", ".join(sorted(registry)))
+
+
 if __name__ == "__main__":
-    sys.exit(main(REPORT))
+    if sys.argv[1:] == ["--check-examples"]:
+        example_registration()
+    elif not sys.argv[1:]:
+        sys.exit(main(REPORT))
+    else:
+        sys.exit("expected no arguments or --check-examples")

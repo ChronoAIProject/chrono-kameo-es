@@ -33,16 +33,16 @@ cargo run --locked --example order_cluster -- tournament
 
 公开榜只需 MongoDB。这个演练的五条结果用来验证一致性。评估生产环境时，先看高峰期同一赛季、同一名额的重复查询占比、MongoDB 聚合耗时和接口 P95。如果热门榜单持续超过延迟目标，且观众能接受短时旧排名，再考虑 Redis 查询缓存。缓存键需要区分赛季和名额；过期时间由允许的陈旧时长决定。缓存未命中或 Redis 暂不可用时回源投影。正式计分、判重和结算仍以持久事件为准。Redis Streams 用作持久队列是另一个选择，它解决的是待写事件的恢复。[写入确认与故障边界](docs/storage-contracts.md#赛事公开榜)
 
-### 三节点实时播报和在线观众
+### 用内存、Redis 和 MongoDB 组合三节点观赛 Actor
 
-场务在一个节点发布提示，另外两个节点通过 Redis Pub/Sub 同时接收。同一观众在不同节点发送心跳时，Redis 有序集合只计一个在线会话；心跳停止后租期自动到期。正式积分仍可从 MongoDB 恢复。
+观众先在一个终端选择赛季，将它存为账号书签，再到另一个节点接着看。裁判录入正式赛果后，第一个观众从 MongoDB 打开赛果卡，第二个观众从 Redis 看到同一张卡。观众还能跨设备追踪最多五场比赛；晚到或断线的人可以查询场务最近两分钟确认的现场状态。场务可以同时广播开场提示、查看在线会话数。
 
 ```sh
 MONGODB_URI=mongodb://127.0.0.1:27017/realtime_demo REDIS_URL=redis://127.0.0.1:6379/ \
   cargo run --release --locked --example order_cluster -- realtime 500
 ```
 
-运行器自动创建三个应用进程，校验广播、重新订阅、在线人数和正式积分，再测量 500 条广播各自到达两个接收节点的耗时。[架构、手动命令和实测数据](docs/realtime-audience.md)
+运行器会校验本地选择、跨设备恢复、赛果判重、冷读和热读，然后测量 500 条广播到达两个接收节点的耗时。书签按账号覆盖，保留 24 小时。赛果卡每次命中续期 60 秒，冷却后下次打开会重新回源。[场景选型、手动命令和故障行为](docs/realtime-audience.md)
 
 ### 本机三节点压测
 
@@ -302,6 +302,8 @@ mongosh --quiet "$MONGODB_URI" --eval 'EJSON.stringify(db.orderSummary.find().so
 ## 部署与验收
 
 API 副本共享权威存储，负载均衡后可水平扩展。对每条流的读侧写入可分配到不同 worker，部署平台可以按 CPU 或队列积压扩缩容。单个热点流的写入吞吐仍受顺序约束，数据库、连接池和分片需要另外规划。库本身不会创建集群资源。
+
+Cargo 当前发布两个示例入口。每个示例都在 SPEC 的 `example_acceptance` 中逐项登记生产证明、增长评估、压力负载和故障恢复合同。新增示例必须启用 Cargo 测试入口并补齐四项。服务 CI 将登记与 Cargo 的实际示例清单、已编译测试名及 FILEMAP 证明入口核对，再运行含真实服务的测试。仓库检查运行固定的 Verus 证明。[订单各模式与实测](docs/order-acceptance.md) · [三节点运行与增长边界](docs/realtime-audience.md) · [计分负载](docs/cluster-benchmarks.md) · [证明范围](docs/business-verification.md)
 
 以仓库固定的 Rust 工具链运行 `cargo fmt --check` 和 `cargo clippy --all-targets --all-features --locked -- -D warnings`。设置 `TEST_MONGODB_URI`、`TEST_REDIS_URL`、`TEST_ELASTICSEARCH_URL` 和 `TEST_KAFKA_BROKERS` 后，运行以下命令。订单进程测试通过 `TEST_ORDER_EXE` 启动刚刚构建的示例。使用自定义 Cargo 目标目录时，将该路径改为实际构建位置。
 

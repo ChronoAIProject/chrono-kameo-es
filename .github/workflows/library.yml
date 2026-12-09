@@ -75,6 +75,7 @@ jobs:
           cargo fmt --check
           cargo clippy --all-targets --all-features --locked -- -D warnings
           cargo build --locked --all-features --example order
+          python3 -B .chrono-harness/ci/contract-selection.py --check-examples
           cargo test --all-features --locked -- --include-ignored
         env:
           TEST_ORDER_EXE: ${{ github.workspace }}/target/debug/examples/order

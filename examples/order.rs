@@ -22,6 +22,9 @@ use std::{collections::HashMap, num::NonZeroUsize, ops::Range, time::Duration};
 // In simple (binary) collation, this range contains exactly the order namespace.
 const ORDER_STREAMS: Range<&str> = "order/".."order0";
 
+#[cfg(test)]
+#[path = "order/acceptance.rs"]
+mod acceptance;
 #[path = "support/business_policy.rs"]
 mod business_policy;
 #[path = "order/instances.rs"]
@@ -73,20 +76,25 @@ fn order_journal(
 async fn ship(id: &str, settings: &HashMap<String, String>) -> StoreResult<()> {
     let entity = match settings.get("ORDER_WRITE_MODE").map(String::as_str) {
         Some("memory") => Entity::memory(),
-        Some("write_behind") => {
-            let db = database().await?;
-            let journal = order_journal(&db, id, settings)?;
-            let capacity = NonZeroUsize::new(128).unwrap();
-            let stream = format!("{}/{}{id}", db.name(), ORDER_STREAMS.start);
-            let queue = queue::provider(&stream, capacity, settings).await?;
-            Entity::write_behind_with_queue(journal, capacity, false, queue).await?
-        }
+        Some("write_behind") => write_behind_order(&database().await?, id, settings).await?,
         None | Some("durable") => {
             Entity::open(order_journal(&database().await?, id, settings)?, false)
         }
         Some(_) => return Err("choose memory, write_behind or durable".into()),
     };
     ship_order(entity).await
+}
+
+async fn write_behind_order(
+    db: &Database,
+    id: &str,
+    settings: &HashMap<String, String>,
+) -> StoreResult<Entity<Order>> {
+    let journal = order_journal(db, id, settings)?;
+    let capacity = NonZeroUsize::new(128).unwrap();
+    let stream = format!("{}/{}{id}", db.name(), ORDER_STREAMS.start);
+    let queue = queue::provider(&stream, capacity, settings).await?;
+    Entity::write_behind_with_queue(journal, capacity, false, queue).await
 }
 
 async fn ship_order(entity: Entity<Order>) -> StoreResult<()> {
