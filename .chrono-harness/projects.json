@@ -71,7 +71,6 @@
           "tool": "verus",
           "argv": [
             "--crate-type=lib",
-            "--edition=2021",
             "--no-cheating",
             "--no-external-by-default",
             "--num-threads",
