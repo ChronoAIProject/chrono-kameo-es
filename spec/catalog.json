@@ -82,7 +82,9 @@
       "acceptance": [
         "Publishing after subscription acknowledgement delivers the same message to both listening nodes in that season. An offline subscriber misses announcements, and explicit resubscription resumes new delivery. Waiting has a finite deadline.",
         "Redis server time controls session leases. Concurrent heartbeats renew one member per session per season, expired members are excluded, and the final lease reclaims the key.",
-        "An unreachable Redis produces a command error while scoring and ranked reads still succeed. The local launcher verifies fan-out to two readers per sample and reports throughput and per-broadcast latency percentiles."
+        "An unreachable Redis produces a command error while scoring and ranked reads still succeed. The local launcher verifies fan-out to two readers per sample and reports throughput and per-broadcast latency percentiles.",
+        "A local viewer actor follows one season per terminal. Saving the selection overwrites one expiring bookmark per account and database. Another peer can resume the latest save. A missing bookmark leaves the local selection intact.",
+        "Opening a published immutable result card reads MongoDB on a cold miss and shares the card across peers. Each cache hit renews its idle TTL atomically. Cold cards expire, unpublished results are not cached, and a Redis outage still permits reading published cards from MongoDB."
       ],
       "evidence": [
         "https://github.com/ChronoAIProject/chrono-kameo-es/issues/59"

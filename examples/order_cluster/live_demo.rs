@@ -69,7 +69,33 @@ pub(super) fn exercise(
     north.expect(&format!("online {season}"), "online=1")?;
     publisher.expect(&format!("online {season}-other"), "online=0")?;
 
+    let account = format!("viewer-{season}");
+    let following = format!("following={season}");
+    // A selection is local until the spectator explicitly saves it for another device.
+    publisher.expect(
+        &format!("follow {season}-qualifier"),
+        &format!("following={season}-qualifier"),
+    )?;
+    publisher.expect(
+        &format!("bookmark {account}"),
+        &format!("saved={season}-qualifier"),
+    )?;
+    publisher.expect(&format!("follow {season}"), &following)?;
+    publisher.expect(&format!("bookmark {account}"), &format!("saved={season}"))?;
+    west.expect("card game", "error=follow a season on this node first")?;
+    west.expect(&format!("resume {account}"), &following)?;
+    west.expect(&format!("resume {account}-other"), "error=bookmark missing")?;
+    west.expect("card game", "card=unpublished source=mongo")?;
     west.expect(&format!("score {season} game alice 7"), "score=recorded")?;
+    north.expect(&format!("score {season} game alice 7"), "score=duplicate")?;
+    west.expect(
+        "card game",
+        r#"card={"player":"alice","points":7} source=mongo"#,
+    )?;
+    publisher.expect(
+        "card game",
+        r#"card={"player":"alice","points":7} source=redis"#,
+    )?;
     north.expect(&format!("top {season} 1"), r#"top=[["alice",7]]"#)?;
 
     let mut latencies = Vec::with_capacity(samples);

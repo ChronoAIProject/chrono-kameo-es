@@ -138,6 +138,20 @@ pub(super) async fn score(
     Ok(status)
 }
 
+/// The public card is the same immutable contribution used by the ranking.
+pub(super) async fn card(
+    db: &Database,
+    season: &str,
+    result: &str,
+) -> StoreResult<Option<Contribution>> {
+    let row = collection(db, CONTRIBUTIONS)
+        .find_one(doc! {"_id": stream_name(season, result)})
+        .await?;
+    Ok(row
+        .map(mongodb::bson::deserialize_from_document)
+        .transpose()?)
+}
+
 pub(super) fn check_limit(limit: u32) -> StoreResult<()> {
     if !board_policy::valid_limit(limit) {
         return Err("limit must be between 1 and 100".into());

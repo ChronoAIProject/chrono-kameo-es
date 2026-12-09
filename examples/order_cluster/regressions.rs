@@ -141,6 +141,16 @@ async fn unavailable_redis_still_allows_durable_scores_and_rankings() -> StoreRe
         nodes[2]
             .0
             .expect("top isolated 1", r#"top=[["alice",7]]"#)?;
+        let reader = &mut nodes[2].0;
+        reader.expect("follow isolated", "following=isolated")?;
+        require(
+            reader.command("bookmark sam")?.starts_with("error="),
+            || "saved without Redis acknowledgement".into(),
+        )?;
+        reader.expect(
+            "card game",
+            r#"card={"player":"alice","points":7} source=mongo"#,
+        )?;
         demo::quit_nodes(nodes)
     })
     .await
