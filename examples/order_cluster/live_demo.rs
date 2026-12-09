@@ -50,7 +50,9 @@ pub(super) fn exercise(
     west.expect("receive 10", "timeout")?;
     north.expect("receive 10", "timeout")?;
 
+    publisher.expect(&format!("live {season}"), "live=unknown")?;
     north.expect("unsubscribe", "unsubscribed")?;
+    publisher.expect(&format!("set-live {season} paused"), "live=paused")?;
     let while_away = publisher.command(&format!("notice {season} while-away"))?;
     // Redis may still be processing the closed socket. Check the subscriber's
     // observable delivery on rejoin, independently of the previous socket count.
@@ -61,6 +63,8 @@ pub(super) fn exercise(
     west.expect("receive 1000", "notice=while-away")?;
     north.expect(&subscribe, &subscribed)?;
     north.expect("receive 10", "timeout")?;
+
+    north.expect(&format!("live {season}"), "live=paused")?;
 
     west.expect(&format!("heartbeat {season} viewer 60000"), "online=1")?;
     north.expect(&format!("heartbeat {season} viewer 60000"), "online=1")?;
@@ -85,6 +89,11 @@ pub(super) fn exercise(
     west.expect("card game", "error=follow a season on this node first")?;
     west.expect(&format!("resume {account}"), &following)?;
     west.expect(&format!("resume {account}-other"), "error=bookmark missing")?;
+    let pin = format!("pin-result {account} game");
+    let pinned = format!(r#"pins=[["{season}","game"]]"#);
+    west.expect(&pin, &pinned)?;
+    north.expect(&format!("pins {account}"), &pinned)?;
+    publisher.expect(&format!("unpin-result {account} game"), "pins=[]")?;
     west.expect("card game", "card=unpublished source=mongo")?;
     west.expect(&format!("score {season} game alice 7"), "score=recorded")?;
     north.expect(&format!("score {season} game alice 7"), "score=duplicate")?;

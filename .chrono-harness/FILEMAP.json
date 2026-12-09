@@ -446,6 +446,13 @@
       "edges": []
     },
     {
+      "path": "docs/order-acceptance.md",
+      "owner": "host",
+      "surface": "documentation",
+      "cost": "unmeasured",
+      "edges": []
+    },
+    {
       "path": "docs/realtime-audience.md",
       "owner": "host",
       "surface": "documentation",
@@ -463,6 +470,18 @@
       "path": "examples/order.rs",
       "owner": "kameo",
       "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:kameo-tests"
+        }
+      ]
+    },
+    {
+      "path": "examples/order/acceptance.rs",
+      "owner": "kameo-tests",
+      "surface": "test",
       "cost": "unmeasured",
       "edges": [
         {
@@ -736,6 +755,51 @@
       ]
     },
     {
+      "path": "examples/order_cluster/venue.rs",
+      "owner": "kameo",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:kameo-tests"
+        }
+      ]
+    },
+    {
+      "path": "examples/order_cluster/watchlist.rs",
+      "owner": "kameo",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:kameo-tests"
+        }
+      ]
+    },
+    {
+      "path": "examples/order_cluster/watchlist_policy.rs",
+      "owner": "kameo",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:kameo-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "business_verification.rs",
+            "operation": "verify.business"
+          }
+        ]
+      }
+    },
+    {
       "path": "examples/support/business_policy.rs",
       "owner": "kameo",
       "surface": "product",
@@ -794,7 +858,12 @@
       "owner": "host",
       "surface": "documentation",
       "cost": "unmeasured",
-      "edges": [],
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:kameo-tests"
+        }
+      ],
       "verification": {
         "role": "data",
         "roots": []

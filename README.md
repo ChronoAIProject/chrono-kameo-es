@@ -35,7 +35,7 @@ cargo run --locked --example order_cluster -- tournament
 
 ### 用内存、Redis 和 MongoDB 组合三节点观赛 Actor
 
-观众先在一个终端选择赛季，将它存为账号书签，再到另一个节点接着看。裁判录入正式赛果后，第一个观众从 MongoDB 打开赛果卡，第二个观众从 Redis 看到同一张卡。场务可以同时广播开场提示、查看在线会话数。
+观众先在一个终端选择赛季，将它存为账号书签，再到另一个节点接着看。裁判录入正式赛果后，第一个观众从 MongoDB 打开赛果卡，第二个观众从 Redis 看到同一张卡。观众还能跨设备追踪最多五场比赛；晚到或断线的人可以查询场务最近两分钟确认的现场状态。场务可以同时广播开场提示、查看在线会话数。
 
 ```sh
 MONGODB_URI=mongodb://127.0.0.1:27017/realtime_demo REDIS_URL=redis://127.0.0.1:6379/ \
@@ -302,6 +302,8 @@ mongosh --quiet "$MONGODB_URI" --eval 'EJSON.stringify(db.orderSummary.find().so
 ## 部署与验收
 
 API 副本共享权威存储，负载均衡后可水平扩展。对每条流的读侧写入可分配到不同 worker，部署平台可以按 CPU 或队列积压扩缩容。单个热点流的写入吞吐仍受顺序约束，数据库、连接池和分片需要另外规划。库本身不会创建集群资源。
+
+Cargo 当前发布两个示例入口。每个示例都在 SPEC 的 `example_acceptance` 中逐项登记生产证明、增长评估、压力负载和故障恢复合同。新增示例必须启用 Cargo 测试入口并补齐四项。服务 CI 将登记与 Cargo 的实际示例清单、已编译测试名及 FILEMAP 证明入口核对，再运行含真实服务的测试。仓库检查运行固定的 Verus 证明。[订单各模式与实测](docs/order-acceptance.md) · [三节点运行与增长边界](docs/realtime-audience.md) · [计分负载](docs/cluster-benchmarks.md) · [证明范围](docs/business-verification.md)
 
 以仓库固定的 Rust 工具链运行 `cargo fmt --check` 和 `cargo clippy --all-targets --all-features --locked -- -D warnings`。设置 `TEST_MONGODB_URI`、`TEST_REDIS_URL`、`TEST_ELASTICSEARCH_URL` 和 `TEST_KAFKA_BROKERS` 后，运行以下命令。订单进程测试通过 `TEST_ORDER_EXE` 启动刚刚构建的示例。使用自定义 Cargo 目标目录时，将该路径改为实际构建位置。
 

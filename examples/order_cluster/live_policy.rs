@@ -1,6 +1,6 @@
 //! Decisions used by live audience commands and the three-peer workload.
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::*;
+use vstd::{prelude::*, string::StringSliceAdditionalSpecFns};
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const PEERS: usize = 3;
@@ -172,4 +172,51 @@ pub(crate) fn expected_points(results: usize) -> [i64; 32] {
         index += 1;
     }
     totals
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(same =>
+    ensures same == (left@ == right@)
+))]
+fn same_phase(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= left.len(), left.len() == right.len(),
+                  forall |j: int| 0 <= j < i ==> #[trigger] left[j] == right[j],
+        decreases left.len() - i
+    ))]
+    while i < left.len() {
+        if left[i] != right[i] {
+            #[cfg(verus_keep_ghost)]
+            proof! { assert(left@[i as int] != right@[i as int]); }
+            return false;
+        }
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(left@ =~= right@); }
+    true
+}
+
+/// Only a staff phase can replace the current value and begin a new 120-second lease.
+#[cfg_attr(verus_keep_ghost, verus_spec(lease =>
+    ensures
+        lease.is_some() == (phase.spec_bytes().len() <= 7 && (
+            phase.spec_bytes() == "warmup".spec_bytes() || phase.spec_bytes() == "running".spec_bytes() ||
+            phase.spec_bytes() == "paused".spec_bytes())),
+        lease.is_some() ==> lease.unwrap() == 120,
+))]
+pub(crate) fn phase_lease(phase: &str) -> Option<u32> {
+    let bytes = phase.as_bytes();
+    if bytes.len() <= 7
+        && (same_phase(bytes, "warmup".as_bytes())
+            || same_phase(bytes, "running".as_bytes())
+            || same_phase(bytes, "paused".as_bytes()))
+    {
+        Some(120)
+    } else {
+        None
+    }
 }

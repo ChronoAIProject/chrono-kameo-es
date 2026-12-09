@@ -32,6 +32,13 @@ mod realtime;
 #[path = "order_cluster/tournament.rs"]
 mod tournament;
 
+#[path = "order_cluster/venue.rs"]
+mod venue;
+#[path = "order_cluster/watchlist.rs"]
+mod watchlist;
+#[path = "order_cluster/watchlist_policy.rs"]
+mod watchlist_policy;
+
 use chrono_kameo_es::{CommandError, Entity, Journal, StoreResult};
 use futures::TryStreamExt;
 use kameo::{
@@ -385,6 +392,9 @@ async fn serve(
             ["follow", season] => view_reply(viewer, View::Follow((*season).into())).await.map(|line| println!("{line}")),
             ["bookmark", user] => view_reply(viewer, View::Bookmark((*user).into())).await.map(|line| println!("{line}")),
             ["resume", user] => view_reply(viewer, View::Resume((*user).into())).await.map(|line| println!("{line}")),
+            ["pin-result", user, result] => view_reply(viewer, View::Pin((*user).into(), (*result).into())).await.map(|line| println!("{line}")),
+            ["unpin-result", user, result] => view_reply(viewer, View::Unpin((*user).into(), (*result).into())).await.map(|line| println!("{line}")),
+            ["pins", user] => view_reply(viewer, View::Pins((*user).into())).await.map(|line| println!("{line}")),
             ["card", result] => view_reply(viewer, View::Card((*result).into())).await.map(|line| println!("{line}")),
             ["board"] => view_reply(viewer, View::Board).await.map(|line| println!("{line}")),
             ["flush-views"] => view_reply(viewer, View::Flush).await.map(|line| println!("{line}")),
@@ -393,7 +403,7 @@ async fn serve(
                 println!("committed views={count}");
                 Ok(())
             }.await,
-            ["subscribe" | "unsubscribe" | "receive" | "notice" | "heartbeat" | "online", ..] => audience.execute(&fields).await,
+            ["subscribe" | "unsubscribe" | "receive" | "notice" | "heartbeat" | "online" | "set-live" | "live", ..] => audience.execute(database.name(), &fields).await,
             ["bench-phase", args @ ..] => bench_worker::run(database, &members, args).await,
             ["score", season, result, player, points] => {
                 submit_score(season, result, player, points, &members).await
@@ -410,7 +420,7 @@ async fn serve(
                 Err(error) => Err(error),
             },
             _ => {
-                Err("use members name=peer-id ..., owner ID, ship ID, revision ID, score SEASON RESULT PLAYER POINTS, top SEASON N, rebuild SEASON, set-board SEASON EXPECTED_REVISION PLACES, settings SEASON, follow SEASON, bookmark ACCOUNT, resume ACCOUNT, card RESULT, board, flush-views, views PEER_ID, or quit".into())
+                Err("use members name=peer-id ..., owner ID, ship ID, revision ID, score SEASON RESULT PLAYER POINTS, top SEASON N, rebuild SEASON, set-board SEASON EXPECTED_REVISION PLACES, settings SEASON, follow SEASON, bookmark ACCOUNT, resume ACCOUNT, pin-result ACCOUNT RESULT, unpin-result ACCOUNT RESULT, pins ACCOUNT, live SEASON, set-live SEASON STATE, card RESULT, board, flush-views, views PEER_ID, or quit".into())
             }
         };
         if let Err(error) = result {

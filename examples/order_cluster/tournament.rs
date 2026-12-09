@@ -3,7 +3,7 @@ use super::{
     board_policy::{self, FilterValue, SettingsWrite},
     cards, collection, leaderboard,
     realtime::CommandConnection,
-    valid_name,
+    valid_name, watchlist,
 };
 use chrono_kameo_es::{Aggregate, Entity, Journal, StoreResult};
 use kameo::prelude::*;
@@ -102,6 +102,9 @@ pub(super) enum View {
     Bookmark(String),
     Resume(String),
     Card(String),
+    Pin(String, String),
+    Unpin(String, String),
+    Pins(String),
     Board,
     Flush,
 }
@@ -146,9 +149,25 @@ impl Viewer {
                 let season = board_policy::followed_season(&self.season)?;
                 cards::read(&mut self.redis, &self.database, season, &result).await
             }
+            View::Pin(user, result) => self.edit_pin(&user, &result, true).await,
+            View::Unpin(user, result) => self.edit_pin(&user, &result, false).await,
+            View::Pins(user) => watchlist::list(&mut self.redis, self.database.name(), &user).await,
             View::Board => self.board().await,
             View::Flush => self.flush().await.map(|()| "views flushed".into()),
         }
+    }
+
+    async fn edit_pin(&mut self, user: &str, result: &str, pin: bool) -> StoreResult<String> {
+        let season = board_policy::followed_season(&self.season)?;
+        watchlist::edit(
+            &mut self.redis,
+            self.database.name(),
+            user,
+            season,
+            result,
+            pin,
+        )
+        .await
     }
 
     fn follow(&mut self, season: &str) -> StoreResult<()> {

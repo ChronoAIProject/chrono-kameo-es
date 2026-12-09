@@ -1,5 +1,5 @@
 //! Per-node Redis connections for the live audience commands.
-use super::{broadcast, presence};
+use super::{broadcast, presence, venue};
 use chrono_kameo_es::StoreResult;
 use redis::{aio::MultiplexedConnection, AsyncConnectionConfig, Client};
 use std::time::Duration;
@@ -52,8 +52,12 @@ impl CommandConnection {
 }
 
 impl Audience {
-    pub(super) async fn execute(&mut self, args: &[&str]) -> StoreResult<()> {
+    pub(super) async fn execute(&mut self, database: &str, args: &[&str]) -> StoreResult<()> {
         let result = match args {
+            ["set-live", season, phase] => venue::publish(&mut self.commands, database, season, phase).await
+                .map(|()| println!("live={phase}")),
+            ["live", season] => venue::current(&mut self.commands, database, season).await
+                .map(|phase| println!("live={phase}")),
             ["subscribe", season] => {
                 self.subscription.subscribe(&client()?, season).await?;
                 println!("subscribed={season}");
@@ -80,7 +84,7 @@ impl Audience {
             }
             ["online", season] => presence::execute(self.commands.get().await?, season, None).await
                 .map(|count| println!("online={count}")),
-            _ => Err("use subscribe SEASON, unsubscribe, receive WAIT_MS, notice SEASON TEXT, heartbeat SEASON SESSION TTL_MS, or online SEASON".into()),
+            _ => Err("use subscribe SEASON, unsubscribe, receive WAIT_MS, notice SEASON TEXT, heartbeat SEASON SESSION TTL_MS, online SEASON, set-live SEASON PHASE, or live SEASON".into()),
         };
         // A failed publish may already have reached subscribers. Drop a broken
         // command connection and let the next command reconnect without replay.

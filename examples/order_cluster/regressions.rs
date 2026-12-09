@@ -123,6 +123,9 @@ async fn unavailable_redis_still_allows_durable_scores_and_rankings() -> StoreRe
             Ok(command)
         })?;
         for (input, index) in [
+            ("live isolated", 0),
+            ("set-live isolated paused", 1),
+            ("pins sam", 2),
             ("notice isolated hello", 0),
             ("subscribe isolated", 1),
             ("heartbeat isolated viewer 1000", 2),
