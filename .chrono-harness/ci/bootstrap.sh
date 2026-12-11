@@ -20,9 +20,20 @@ case "$#:${1:-}" in
     2:--verified) verified=${2:?missing verified tool directory} ;;
     *) echo 'expected no arguments or --verified DIRECTORY' >&2; exit 2 ;;
 esac
+programs=$(jq -er '.tools[].program | select(startswith(".chrono-harness/bin/"))' .chrono-harness/config.json)
+[ -n "$programs" ] || { echo "Missing registered host tools." >&2; exit 2; }
 if [ -z "$verified" ] && [ "${GITHUB_ACTIONS:-}" = true ]; then
     mise trust
-    mise install
+    # Verus needs the pinned Rust toolchain. Bind the host programs from its check profile.
+    set -- rust http:verus http:chrono-diagnostics
+    while IFS= read -r program; do
+        name=${program#".chrono-harness/bin/"}
+        case "$name" in */*|""|.|..) echo "Invalid registered tool path: $program" >&2; exit 1 ;; esac
+        set -- "$@" "http:$name"
+    done <<EOF
+$programs
+EOF
+    mise install "$@"
 fi
 
 bin=.chrono-harness/bin
@@ -32,7 +43,6 @@ if [ -L "$bin" ]; then
 fi
 mkdir -p "$bin"
 # Only the executables declared as host-local entry points need links.
-programs=$(jq -er '.tools[].program | select(startswith(".chrono-harness/bin/"))' .chrono-harness/config.json)
 while IFS= read -r program; do
     case "${program#"$bin"/}" in */*|""|.|..) echo "Invalid tool path: $program" >&2; exit 1 ;; esac
     name=${program##*/}
