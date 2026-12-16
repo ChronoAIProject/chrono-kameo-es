@@ -1,6 +1,7 @@
-_commit: v0.1.68
+_commit: v0.2.3
 _src_path: gh:chrono-harness/chrono-harness-copier
 dependabot_auto_merge: true
+dependabot_compatible_only: false
 dependabot_updates:
 -   directory: /
     groups:
@@ -44,15 +45,21 @@ features:
 - verus
 generate_check: false
 github_templates: true
+language: zh-CN
 local_check_retention: false
 manage_roadmap: true
 native_check_keep_seconds: 0
+portable_guides: false
 project_guide: ''
 publisher_workflow: Release
 release_plan: {}
 repository: "ChronoAIProject/chrono-kameo-es"
 required_check: check
 roadmap_actions_lock: false
-strict_host_adapters: {}
-tool_install_channels: stable
+rust_contracts: false
+strict_host_adapters:
+    verus_macro_crate: verus_builtin_macros
+tool_install_channels: pinned
 tool_versions: {}
+worktree_maintenance: false
+

@@ -4,7 +4,7 @@
   "enforcement": "enabled",
   "runner": {
     "path": ".chrono-harness/bin/chrono-harness",
-    "version": "0.1.32",
+    "version": "0.1.52",
     "sha256": null
   },
   "registries": {
@@ -241,12 +241,6 @@
       "tracked": false
     },
     {
-      "path": ".chrono-harness/state/template-proof/",
-      "owner": "host",
-      "kind": "proof-compiler-output",
-      "tracked": false
-    },
-    {
       "path": ".chrono-harness/pr.json",
       "owner": "host",
       "kind": "pr-binding",
@@ -283,7 +277,7 @@
       "tracked": false
     },
     {
-      "path": ".chrono-harness/state/storage-proof/",
+      "path": ".chrono-harness/state/business-proof/",
       "owner": "kameo",
       "kind": "proof-compiler-output",
       "tracked": false
