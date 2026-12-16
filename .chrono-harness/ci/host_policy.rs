@@ -37,6 +37,17 @@ pub fn accepted_step(i: usize, digest: &String) -> (ok: bool)
     }
 }
 
+/// Test-only code and boundary-only source must be explicitly identified.
+pub fn admitted_source(test: bool, adapter: bool, product: bool, proved: bool, routed: bool) -> (ok: bool)
+    ensures ok == (routed && (
+        (test && !product && !adapter) ||
+        (!test && product && (adapter != proved))
+    )),
+{
+    if !routed || test == product { return false; }
+    if test { !adapter } else { adapter != proved }
+}
+
 pub fn required_plan(ops: &[String]) -> (ok: bool)
     ensures ok == (ops.len() == 5 && ops@[0]@ == "check.rust-contracts"@
         && ops@[1]@ == "prepare.business-proof"@ && ops@[2]@ == "verify.host"@
@@ -63,6 +74,62 @@ mod checks {
             );
             assert!(!accepted_step(i, &String::new()));
         }
+    }
+
+    #[test]
+    fn reject_unregistered_rust_exemptions() {
+        let catalog: Value = serde_json::from_str(include_str!("../../spec/catalog.json")).unwrap();
+        let registry: Value = serde_json::from_str(include_str!("../FILEMAP.json")).unwrap();
+        let mut adapters: Vec<String> =
+            serde_json::from_value(catalog["rust_sources"]["external_adapters"].clone()).unwrap();
+        let mut tests: Vec<String> =
+            serde_json::from_value(catalog["rust_sources"]["tests"].clone()).unwrap();
+        for row in registry["files"].as_array().unwrap() {
+            let path = row["path"].as_str().unwrap();
+            if !path.ends_with(".rs") {
+                continue;
+            }
+            let take = |paths: &mut Vec<String>| {
+                paths
+                    .iter()
+                    .position(|s| s == path)
+                    .map(|i| paths.remove(i))
+                    .is_some()
+            };
+            let adapter = take(&mut adapters);
+            let test = take(&mut tests);
+            let routed =
+                row["edges"].as_array().unwrap().iter().any(|edge| {
+                    edge["kind"] == "test-execution" && edge["to"] == "test:kameo-tests"
+                });
+            let binding = &row["verification"];
+            let proved = binding["role"] == "program"
+                && binding["roots"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|root| root["operation"] == "verify.business");
+            let product = row["surface"] == "product" && row["owner"] == "kameo";
+            assert!(
+                admitted_source(test, adapter, product, proved, routed),
+                "{path}"
+            );
+            if test {
+                assert_eq!(row["surface"], "test", "{path}");
+            }
+            if adapter {
+                // The upstream inspector only permits contracts on program roots.
+                // Keep uncompiled adapters ineligible for a declaration-only proof.
+                assert_eq!(binding["role"], "data", "{path}");
+            }
+        }
+        assert!(
+            adapters.is_empty() && tests.is_empty(),
+            "{adapters:?} {tests:?}"
+        );
+        assert!(!admitted_source(false, false, true, false, true));
+        assert!(!admitted_source(false, false, false, false, true));
+        assert!(!admitted_source(false, false, true, true, false));
     }
 
     #[test]
