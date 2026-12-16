@@ -34,9 +34,11 @@
       "actions": {
         "execute": {
           "operation": "test.contract-selection",
-          "tool": "python3",
+          "tool": "chrono-harness",
           "argv": [
-            "-B",
+            "native-source-v1",
+            "python-unittest",
+            ".chrono-harness/ci/contract-selection.py",
             ".chrono-harness/ci/test_contract_selection.py"
           ]
         }
@@ -84,8 +86,38 @@
             "-Zchecksum-hash-algorithm=sha256"
           ],
           "output_contract": {
-            "version": "0.2026.04.24.f8e1704",
-            "commit": "f8e17045c4ac17a02e566b8997070f2eecc255be"
+            "version": "0.2026.12.06.d8ac11a",
+            "commit": "d8ac11accc6e2977d3f2b528d81cca437b47f18f"
+          }
+        },
+        "contracts": {
+          "operation": "check.rust-contracts",
+          "tool": "chrono-judge-registration",
+          "argv": [
+            "rust-contracts",
+            ".chrono-harness/config.json"
+          ]
+        },
+        "verify-host": {
+          "operation": "verify.host",
+          "tool": "verus",
+          "argv": [
+            "--crate-type=lib",
+            "--no-cheating",
+            "--no-external-by-default",
+            "--num-threads",
+            "2",
+            "--output-json",
+            "--compile",
+            "--emit=link=.chrono-harness/state/business-proof/verify.host.rlib,dep-info=.chrono-harness/state/business-proof/verify.host.rlib.d",
+            ".chrono-harness/ci/host_adapters.rs",
+            "-o",
+            ".chrono-harness/state/business-proof/verify.host.rlib",
+            "-Zchecksum-hash-algorithm=sha256"
+          ],
+          "output_contract": {
+            "version": "0.2026.12.06.d8ac11a",
+            "commit": "d8ac11accc6e2977d3f2b528d81cca437b47f18f"
           }
         }
       }

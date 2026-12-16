@@ -24,6 +24,12 @@ Cargo 和 Verus 编译同一份 Rust 业务实现。普通构建调用生产函�
 
 [命令和日志证明](../src/command_policy.rs) · [存储与队列证明](../src/storage_policy.rs) · [Kafka 恢复与载荷边界](../src/recovery_policy.rs) · [日志测试](../src/tests.rs) · [命令模式测试](../src/modes_tests.rs) · [队列测试](../src/queue/tests.rs)
 
+## 订单 CQRS
+
+订单进程通过 `parse_request` 区分命令与查询，`stream_key` 和 `order_stream` 构造消息键和日志流。订单重试由 `shipment_notice` 决定通知中的版本。[订单规则](../examples/support/business_policy.rs) · [实际消息处理](../examples/order/cqrs.rs)
+
+Redis 适配器把空闲时间、消费组错误和认领页交给 `claim_idle_ms`、`group_error`、`claim_step`。投影读端通过 `valid_minimum`、`projection_action` 和 `query_result` 验证最低版本、落后与可读状态。Verus 证明这些决策。Redis 的持久化、MongoDB 写入、进程退出和重投由 [消息流测试](../src/messaging.rs) 及 [订单合约](../examples/order/cqrs_tests.rs) 覆盖。后者在投影失败后重新认领消息，验证超前的通知保持待处理，并测量提交、投影和查询。
+
 ## 三节点业务示例
 
 | SPEC 验收 | 用户入口与 Verus 性质 | 服务、进程与验收证据 |
@@ -53,7 +59,11 @@ Cargo 和 Verus 编译同一份 Rust 业务实现。普通构建调用生产函�
 
 `chrono-kameo-es/business-verification` 的第 1 项由登记的生产证明根及固定工具实现，第 2 项由上述各行连接业务入口、性质和外部假设，第 3 项按同一候选的 PR 检查和实际落地提交的 push 检查分别核对。
 
-在本仓按首次设置准备工具，并在宿主管理的本地检出中运行 `.chrono-harness/bin/chrono-harness check`。GitHub 的 `Template file checks` 对 PR 合并候选和目标分支推送执行同一入口；手动重放该工作流时传入完整的基线与候选提交 ID。检查根据两个版本的文件登记选择操作。`verify.business` 以两个线程运行固定版本的 Verus `0.2026.04.24.f8e1704`，开启 `--no-cheating` 和 `--no-external-by-default`，输出 JSON、编译物及带摘要的依赖信息。Rust 应用和服务测试使用仓库登记的 Rust 1.97.0。[操作登记](../.chrono-harness/projects.json) · [文件登记](../.chrono-harness/FILEMAP.json) · [CI 入口](../.github/workflows/file-checks.yml)
+在 chrono-worktree 创建的集成检出完成首次设置，提交候选后运行 `.chrono-harness/bin/chrono-harness check`。GitHub 的 `Template file checks` 对 PR 合并候选和目标分支推送执行同一入口。[操作登记](../.chrono-harness/projects.json) · [文件登记](../.chrono-harness/FILEMAP.json) · [CI 入口](../.github/workflows/file-checks.yml) · [升级路线图](https://github.com/ChronoAIProject/chrono-kameo-es/issues/90)
+
+1. 文件登记要求新增文件显式分类。Rust 生产文件通过 `test:kameo-tests` 进入全仓 `rust-contracts` 检查。判官枚举实际函数，拒绝缺少后置条件、证明未调度或外部边界摘要过期。新增协议适配器须在 [SPEC 的 rust_sources](../spec/catalog.json) 列明。新增业务判断应在生产证明模块中实现，并由适配器调用。
+2. Verus 的 `program` 行必须由所登记的根实际编译。运行器核对编译依赖、长度和 SHA-256。仅调用外部服务、转发协议或适配类型的文件在 Verus 输入中属于 `data`，同时保留 `product` 和逐函数检查。此类文件没有证明根，判官会拒绝在其中声明未编译的后置条件。每个外部函数紧邻的 `verus-boundary` 记录函数摘要和边界理由。改动后先核对其业务判断是否已经提取并证明，再更新摘要，最后运行对应服务合同。
+3. `verify.host` 验证安装、平台选择、文件分类和计划判定。Cargo 测试把部署文件的实际 SHA-256 和登记输入交给这些判定。修改安装或工作流时，先核实行为和上游来源，再更新 [宿主策略](../.chrono-harness/ci/host_policy.rs)。`verify.business` 编译上表列出的生产判断。两个操作均使用 Verus `0.2026.12.06.d8ac11a` 和 Rust 1.100.1、两个线程、`--no-cheating`、`--no-external-by-default` 和整根 JSON 结果。应用及原生服务测试保持 Rust 1.97.0。
 
 核对指定提交的 `check` 与 `contract` 两项结果。前者的 `chrono-check-<run>-<attempt>` 附件保存判定报告。后者的 `select` 作业列出固定的两端提交及运行或跳过原因。需外部服务的输入会选中 MongoDB、Redis、Kafka、Elasticsearch 作业，运行包含 ignored 用例的实际 Rust 合约。第二个 Redis 实例的故障切换检查有单独的环境前置条件。[服务 CI](../.github/workflows/library.yml) · [本地服务与额外副本配置](../README.md#部署与验收)
 

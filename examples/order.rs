@@ -15,7 +15,7 @@ use mongodb::{
     },
     Client, Database, IndexModel,
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::json;
 use std::{collections::HashMap, num::NonZeroUsize, ops::Range, time::Duration};
 
@@ -29,6 +29,7 @@ mod acceptance;
 mod business_policy;
 #[path = "order/cqrs.rs"]
 mod cqrs;
+use business_policy::{require_projected_revision, write_mode, Request, WriteMode};
 #[path = "order/instances.rs"]
 mod instances;
 #[path = "support/order.rs"]
@@ -42,6 +43,7 @@ struct OrderActor(Entity<Order>);
 struct Ship;
 impl Message<Ship> for OrderActor {
     type Reply = Result<i64, CommandError<&'static str>>;
+    // verus-boundary 1666f85cbef428465a5569f620db1df00a636c34f02af704b6a95956edd3ccc1 Forward the typed Kameo command result so retries can distinguish rejection from transport failure.
     async fn handle(&mut self, _: Ship, _: &mut Context<Self, Self::Reply>) -> Self::Reply {
         self.0.execute(Order::ship).await
     }
@@ -50,11 +52,13 @@ impl Message<Ship> for OrderActor {
 struct Flush;
 impl Message<Flush> for OrderActor {
     type Reply = Result<(), String>;
+    // verus-boundary 240abffc7f37203059882ca26beea7743029d2eba090e30fe6b2164cf28a6705 Kameo flush reply forwards the asynchronous entity acknowledgement.
     async fn handle(&mut self, _: Flush, _: &mut Context<Self, Self::Reply>) -> Self::Reply {
         self.0.flush().await.map_err(|e| e.to_string())
     }
 }
 
+// verus-boundary f9ae739206ce8003d5070c5ce728c8968de84bea1ea2830f101853abc7a9d0cc Read MONGODB_URI and open the driver's default database.
 async fn database() -> StoreResult<Database> {
     let uri = std::env::var("MONGODB_URI").map_err(|error| format!("MONGODB_URI: {error}"))?;
     let client = Client::with_uri_str(uri).await?;
@@ -63,27 +67,27 @@ async fn database() -> StoreResult<Database> {
         .ok_or("include a database in MONGODB_URI")?)
 }
 
+// verus-boundary c683c6bd69c97ec3ee4b0b56017ace863cc23eaf8d40c7ff342e29193e321fca Resolve provider settings against the MongoDB order stream.
 fn order_journal(
     db: &Database,
     id: &str,
     settings: &HashMap<String, String>,
 ) -> StoreResult<Journal> {
-    let stream = format!("{}{id}", ORDER_STREAMS.start);
+    let stream = business_policy::order_stream(id);
     Ok(Journal(providers(db, &stream, settings)?))
 }
 
+// verus-boundary f9b65aab8ac8202e650b544986d451cd7326af50f7d521053d92be61b54ae5e1 Open the entity selected by write_mode using the configured storage and queue clients.
 async fn ship(id: &str, settings: &HashMap<String, String>) -> StoreResult<()> {
-    let entity = match settings.get("ORDER_WRITE_MODE").map(String::as_str) {
-        Some("memory") => Entity::memory(),
-        Some("write_behind") => write_behind_order(&database().await?, id, settings).await?,
-        None | Some("durable") => {
-            Entity::open(order_journal(&database().await?, id, settings)?, false)
-        }
-        Some(_) => return Err("choose memory, write_behind or durable".into()),
+    let entity = match write_mode(settings.get("ORDER_WRITE_MODE").map(String::as_str))? {
+        WriteMode::Memory => Entity::memory(),
+        WriteMode::WriteBehind => write_behind_order(&database().await?, id, settings).await?,
+        WriteMode::Durable => Entity::open(order_journal(&database().await?, id, settings)?, false),
     };
     ship_order(entity).await
 }
 
+// verus-boundary 3475e71a5be8c22de3dd8f37e00856ca0e3e0c97c3e0b85f32f509b250a36147 Construct the asynchronous provider queue and attach it to the journal.
 async fn write_behind_order(
     db: &Database,
     id: &str,
@@ -91,11 +95,12 @@ async fn write_behind_order(
 ) -> StoreResult<Entity<Order>> {
     let journal = order_journal(db, id, settings)?;
     let capacity = NonZeroUsize::new(128).unwrap();
-    let stream = format!("{}/{}{id}", db.name(), ORDER_STREAMS.start);
+    let stream = format!("{}/{}", db.name(), business_policy::order_stream(id));
     let queue = queue::provider(&stream, capacity, settings).await?;
     Entity::write_behind_with_queue(journal, capacity, false, queue).await
 }
 
+// verus-boundary 94a30332ccc67263ad71014d853d5cde0483946108076a150c35201b5e58778d Drive Kameo Ship and Flush requests before printing the acknowledged revision.
 async fn ship_order(entity: Entity<Order>) -> StoreResult<()> {
     let actor: ActorRef<OrderActor> = OrderActor::spawn(OrderActor(entity));
     let revision = actor.ask(Ship).await.map_err(|e| e.to_string())?;
@@ -104,6 +109,7 @@ async fn ship_order(entity: Entity<Order>) -> StoreResult<()> {
     Ok(())
 }
 
+// verus-boundary b4ac87cf45bcf395f48c93facb82f238d42a4bf44e619521e55b7fb2f4221183 Configure MongoDB write concern and create the summary index.
 async fn order_projection(db: &Database) -> StoreResult<MongoProjection> {
     let options = CollectionOptions::builder()
         .write_concern(
@@ -126,21 +132,17 @@ async fn order_projection(db: &Database) -> StoreResult<MongoProjection> {
     Ok(target)
 }
 
+// verus-boundary bb07bac630d82839ac19ae510e80e7fcffe79ac09df5f231ad5764ecb2f70527 Serialize the order state to JSON and await the projection write.
 async fn project_order(journal: &Journal, target: &MongoProjection, id: &str) -> StoreResult<i64> {
     journal.project::<Order>(target, id, summary).await
 }
 
+// verus-boundary 3d3623141bd48ef362e89b9709fcc826c6d819751f09973e0d020d0142225e3f Encode the shipped field as the order summary JSON document.
 fn summary(order: &Order) -> serde_json::Value {
     json!({"shipped":order.shipped})
 }
 
-fn require_projected_revision(revision: i64) -> StoreResult<i64> {
-    if !business_policy::has_projection(revision) {
-        return Err("order has no committed events".into());
-    }
-    Ok(revision)
-}
-
+// verus-boundary d82a988732fbcd27be5a6b57b5ae0a008ffe4c13050d46d63137928beca85cd7 Stream MongoDB bindings and replay each provider, counting via count_projection.
 async fn reconcile(db: &Database, settings: &HashMap<String, String>) -> StoreResult<usize> {
     #[derive(Deserialize)]
     struct Binding {
@@ -182,36 +184,8 @@ async fn reconcile(db: &Database, settings: &HashMap<String, String>) -> StoreRe
     Ok(count)
 }
 
-#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
-enum Request {
-    MemoryDemo,
-    Ship(String),
-    Project(String),
-    Reconcile,
-    Submit(String),
-    Enqueue(String),
-    Consume,
-    ProjectNext,
-    Get(String, i64),
-}
-
 impl Request {
-    fn parse(args: &[String]) -> StoreResult<Self> {
-        match args {
-            [] => Ok(Self::MemoryDemo),
-            [command, id] if command == "ship" => Ok(Self::Ship(id.clone())),
-            [command, id] if command == "project" => Ok(Self::Project(id.clone())),
-            [command] if command == "reconcile" => Ok(Self::Reconcile),
-            [command, id] if command == "submit" => Ok(Self::Submit(id.clone())),
-            [command, id] if command == "enqueue" => Ok(Self::Enqueue(id.clone())),
-            [command] if command == "consume" => Ok(Self::Consume),
-            [command] if command == "project-next" => Ok(Self::ProjectNext),
-            [command, id] if command == "get" => Ok(Self::Get(id.clone(), 0)),
-            [command, id, revision] if command == "get" => Ok(Self::Get(id.clone(), revision.parse()?)),
-            _ => Err("usage: order | order ship|project|submit|enqueue ID | order reconcile|consume|project-next | order get ID [MIN_REVISION]".into()),
-        }
-    }
-
+    // verus-boundary 104a089b67b4aafee6289942c4bae57b90a6e04273983322c86156db076b599d Dispatch a parsed request to the actor or projection clients and print the reply.
     async fn execute(self) -> StoreResult<()> {
         match self {
             Self::MemoryDemo => ship_order(Entity::memory()).await?,
@@ -264,12 +238,16 @@ impl Request {
     }
 }
 
+// verus-boundary 680d6cd34880c6f641a6f3a6944cdaeb781e9474681d54bd3f84cbc67390c4c7 Dispatch OS arguments to the worker pipe or the verified request parser.
 fn main() -> StoreResult<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args == ["--instance"] {
         instances::serve()
     } else {
-        instances::run(Request::parse(&args)?)
+        let minimum = business_policy::minimum_argument(&args)
+            .map(str::parse::<i64>)
+            .transpose()?;
+        instances::run(business_policy::parse_request(&args, minimum)?)
     }
 }
 

@@ -1,14 +1,10 @@
 //! Latest short-lived staff update for one venue. Spectators can read it after reconnecting.
-use super::{board_policy::audience_id, live_policy::phase_lease, realtime::CommandConnection};
+use super::{
+    board_policy::venue_key as key, live_policy::phase_lease, realtime::CommandConnection,
+};
 use chrono_kameo_es::StoreResult;
 
-fn key(database: &str, season: &str) -> StoreResult<String> {
-    if !audience_id(season.as_bytes()) {
-        return Err("invalid venue season (1..=128 identifier bytes)".into());
-    }
-    Ok(format!("chrono-kameo-es:venue:v1:{database}:{season}"))
-}
-
+// verus-boundary a1cc94b1ba64a78df60e8598c8d3471ec1c7ec353889bf02eb03701175afa112 Write the current phase via Redis SET using phase_lease for expiration.
 pub(super) async fn publish(
     redis: &mut CommandConnection,
     database: &str,
@@ -27,6 +23,7 @@ pub(super) async fn publish(
         .await
 }
 
+// verus-boundary f06b15c52ca53a9c91f239619c6470a991de26eb435e4a022e87ca81e691f492 Read the active Redis phase and reject invalid values via phase_lease.
 pub(super) async fn current(
     redis: &mut CommandConnection,
     database: &str,

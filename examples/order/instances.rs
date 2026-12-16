@@ -11,20 +11,16 @@ use std::{
 const COUNT: usize = 3;
 
 // A named order goes to one fixed slot. Reconciliation scans the entire database once.
+// verus-boundary 78c3abe1180701a95e400ad63f43fcb84ae2a60fa023ed0911df37715357a933 SHA-256 supplies the digest byte to the verified three-slot dispatch.
 fn assignments(request: &Request) -> [Option<&Request>; COUNT] {
-    let key = match request {
-        Request::MemoryDemo => None,
-        Request::Ship(id)
-        | Request::Project(id)
-        | Request::Submit(id)
-        | Request::Enqueue(id)
-        | Request::Get(id, _) => Some(Sha256::digest(id.as_bytes())[0]),
-        Request::Reconcile | Request::Consume | Request::ProjectNext => Some(0),
-    };
-    business_policy::assignments(key).map(|assigned| assigned.then_some(request))
+    let digest = business_policy::order_id(request)
+        .map(|id| Sha256::digest(id.as_bytes())[0])
+        .unwrap_or(0);
+    business_policy::assignments(request, digest)
 }
 
 #[tokio::main(flavor = "current_thread")]
+// verus-boundary 60fa84697862c37ae2312bf31e4de0ffa6d7f77003bed8fd3227dfca6f248963 Read the parent pipe and deserialize the request on the Tokio worker runtime.
 pub(super) async fn serve() -> StoreResult<()> {
     println!("ready pid={}", process::id());
     io::stdout().flush()?;
@@ -42,6 +38,7 @@ struct Instance {
 }
 
 impl Instance {
+    // verus-boundary 92b11df971c1e3f7e7ccedca8f1ec85a8ff4a107a1b10e1e4f01e025e041e921 Spawn the current executable and check its PID in the readiness frame.
     fn start() -> StoreResult<Self> {
         let child = Command::new(env::current_exe()?)
             .arg("--instance")
@@ -61,6 +58,7 @@ impl Instance {
         Ok(instance)
     }
 
+    // verus-boundary b2b83d7926427c0048ae0d16891ccc7c69231219ff8f281459cfc4c85c88bd9b Encode the request as a JSON line on the child pipe.
     fn dispatch(&mut self, request: &Request) -> StoreResult<()> {
         let input = self.child.stdin.as_mut().expect("piped stdin");
         serde_json::to_writer(&mut *input, request)?;
@@ -68,6 +66,7 @@ impl Instance {
         Ok(())
     }
 
+    // verus-boundary 4a74eae9cdea2ea60dd8c1eb8ed87775c2b6d89e2628e4117e2f91633564a35c Drain stdout and propagate the operating system exit status.
     fn finish(&mut self) -> StoreResult<()> {
         self.child.stdin.take();
         let mut output = self.child.stdout.take().expect("piped stdout");
@@ -87,6 +86,7 @@ impl Instance {
 // On partial startup or dispatch failure, close the request pipes. Let already
 // dispatched work finish, including flush, before the launcher returns.
 impl Drop for Instance {
+    // verus-boundary ffc37b3c737e7031c9c33df91f4edddab631371228a6e8a42c1c8096b3e4c73a Close the pipe and wait for the child on partial startup or teardown.
     fn drop(&mut self) {
         self.child.stdin.take();
         if let Some(mut output) = self.child.stdout.take() {
@@ -96,6 +96,7 @@ impl Drop for Instance {
     }
 }
 
+// verus-boundary 0ce37646d3d326b31d1cf59bded3590449c6123af6b2d6a61396120ae537f846 Launch workers, dispatch via assignments and collect their exit statuses.
 pub(super) fn run(request: Request) -> StoreResult<()> {
     let mut instances = (0..COUNT)
         .map(|_| Instance::start())

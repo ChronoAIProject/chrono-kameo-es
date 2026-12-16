@@ -1,5 +1,5 @@
 use super::*;
-use crate::recovery_policy::{command_policy::next_revision, storage_policy};
+use crate::recovery_policy::{command_policy::append_revision, storage_policy};
 use mongodb::{
     bson::{self, doc, Document},
     options::{
@@ -10,6 +10,7 @@ use mongodb::{
 };
 use std::{fmt, sync::LazyLock, time::Duration};
 
+// verus-boundary 51b75f3497d20cec62cd631b54aacb6d710d8e48ecadf7c5faa05dc18c5a6fd6 Configures MongoDB read preference and durability on a driver collection.
 fn collection(db: &Database, name: &str) -> Collection<Document> {
     let options = CollectionOptions::builder()
         .write_concern(
@@ -32,6 +33,7 @@ pub(super) struct MongoStateStore {
 }
 
 impl MongoStateStore {
+    // verus-boundary e6ae269304b484da851c3cf40511c3d92a89d58afcf868af6731e3c6141b8f9c Binds the snapshot collection to the stream and event provider.
     pub fn new(db: &Database, stream: &str, event_kind: &str) -> Self {
         Self {
             snapshots: collection(db, "stateSnapshots"),
@@ -39,6 +41,7 @@ impl MongoStateStore {
             event_kind: event_kind.into(),
         }
     }
+    // verus-boundary 4dba24a5eacd92d0af04abe6bafd2baad067d9bbb713261a99c09077f6beac84 Encodes the MongoDB snapshot identity as BSON.
     fn identity(&self) -> Document {
         doc! {"_id": &self.stream, "eventStore": &self.event_kind}
     }
@@ -46,6 +49,7 @@ impl MongoStateStore {
 
 #[async_trait]
 impl StateStore for MongoStateStore {
+    // verus-boundary f3ea927e4ceb574e76d9c51e1ad91fd79beecdf6d18893162a77f9e760416978 Performs the MongoDB binding upsert and decodes the snapshot after bound_to_store.
     async fn load(&self) -> StoreResult<Option<Record>> {
         // Bind the choice before the first claim, including concurrent cold starts.
         // The unique _id selects one binding even if replicas choose different stores.
@@ -59,7 +63,7 @@ impl StateStore for MongoStateStore {
             .return_document(mongodb::options::ReturnDocument::After)
             .await?
             .ok_or("missing snapshot binding")?;
-        if snapshot.get_str("eventStore")? != self.event_kind {
+        if !storage_policy::bound_to_store(snapshot.get_str("eventStore")?, &self.event_kind) {
             return Err("stream already bound to another event store".into());
         }
         if snapshot.get_i64("revision")? == 0 {
@@ -68,6 +72,7 @@ impl StateStore for MongoStateStore {
         Ok(Some(bson::deserialize_from_document(snapshot)?))
     }
 
+    // verus-boundary 3b9f0c59a9f804d6392792ca2b83dcbdd5dc6180786b5b32298e779876c301cb Sends the guarded snapshot update and checks the driver match count.
     async fn save(&self, snapshot: &Record) -> StoreResult<()> {
         let document = bson::serialize_to_document(snapshot)?;
         let newer = revision_update_condition(snapshot.revision, "$revision".into());
@@ -87,6 +92,7 @@ impl StateStore for MongoStateStore {
 }
 
 /// MongoDB evaluates this guard against the stored value inside the atomic update.
+// verus-boundary 522fd503d303ec0005a4f9258ebd46b2d15d6c5b3c3e67ceccd9e9808b95701c Renders the verified revision_predicate as a BSON expression.
 pub(super) fn revision_update_condition(incoming: i64, stored: bson::Bson) -> bson::Bson {
     match storage_policy::revision_predicate(incoming) {
         Some((operator, bound)) => doc! {operator: [stored, bound]}.into(),
@@ -111,6 +117,7 @@ pub struct MongoEventTooLarge {
 }
 
 impl fmt::Display for MongoEventTooLarge {
+    // verus-boundary 4e6a061f7596fcc8634ab7f833fb73ca9b5b3b8ac56c807afc77c7e4b8727231 Formats the stream-specific BSON limit error through std::fmt.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.max_payload_bytes {
             Some(max) => write!(
@@ -129,6 +136,7 @@ impl Error for MongoEventTooLarge {}
 
 /// Maximum UTF-8 bytes in a serialized MongoDB event payload for this stream.
 /// Returns None if the stream ID alone leaves no room for an event.
+// verus-boundary 62c768764df794fd4409f2b965486948a947333ef04f0ee602ab8167d34c1dcf Measures serialized BSON overhead for payload_limit using LazyLock.
 pub fn mongo_event_max_payload_bytes(stream: &str) -> Option<usize> {
     static HEAD_OVERHEAD: LazyLock<usize> = LazyLock::new(|| {
         let mut head = active_page(1, 0, vec![event(1, "")]);
@@ -141,14 +149,17 @@ pub fn mongo_event_max_payload_bytes(stream: &str) -> Option<usize> {
     crate::recovery_policy::payload_limit(BSON_DOCUMENT_LIMIT, *HEAD_OVERHEAD, stream.len())
 }
 
+// verus-boundary 07fecd97fdd29f6e98a86af2ae7a31a63bcd3b6ba5520b598b9315cbf51804dd Encodes the legacy MongoDB compound key.
 fn legacy_id(stream: &str, bucket: i64) -> Document {
     doc! {"stream": stream, "bucket": bucket}
 }
 
+// verus-boundary c134906fb7dc4da7ba94056554afeea23fd6d8688772befaf3dd888224034532 Encodes a revision and serialized payload as BSON.
 fn event(revision: i64, payload: &str) -> Document {
     doc! {"revision": revision, "payload": payload}
 }
 
+// verus-boundary e87f1f3d261e10ccd22fba78677106ac54fd5cf9d9ae207edb1d3e2571e25c0c Builds the MongoDB active page document with its event array.
 fn active_page(revision: i64, page_after: i64, events: Vec<Document>) -> Document {
     doc! {"revision": revision, "pageAfter": page_after, "sealed": false, "events": events}
 }
@@ -159,6 +170,7 @@ pub(super) struct MongoEventStore {
 }
 
 impl MongoEventStore {
+    // verus-boundary a9932830e5d55fb58ad6b8760d3efc20a3420ba0972e8cd1cf8488e57ca2c852 Opens the MongoDB event collection for the requested stream.
     pub fn new(db: &Database, stream: &str) -> Self {
         Self {
             logs: collection(db, "eventStreams"),
@@ -166,14 +178,17 @@ impl MongoEventStore {
         }
     }
 
+    // verus-boundary e282fdfa827f771e4da6b5b149abe5c503762437ba6d3218e654dc14b91abbb8 Encodes the reserved MongoDB head key as BSON.
     fn head_id(&self) -> Document {
         doc! {"_id": legacy_id(&self.stream, -1)}
     }
 
+    // verus-boundary b8976c8abafac038d33d012328fa448c7f6df6c8f5e7d028e35bdd5e07709d97 Encodes the MongoDB archive key with the inclusive revision.
     fn archive_id(&self, through: i64) -> Document {
         doc! {"stream": &self.stream, "through": through}
     }
 
+    // verus-boundary 42adc585a0042733a8443e6216ad2c03ee58ce3b40236d60e371ec2c2e2458b6 Deserializes a MongoDB event array through Serde.
     fn entries(doc: Document) -> StoreResult<Vec<Record>> {
         #[derive(Deserialize)]
         struct Page {
@@ -182,6 +197,7 @@ impl MongoEventStore {
         Ok(bson::deserialize_from_document::<Page>(doc)?.events)
     }
 
+    // verus-boundary 404e3dd71fc869e57939832734ac623c5372bd2c06ce7191e85d1727e56e4ee3 Upserts a BSON archive using legacy_bucket for older page keys.
     async fn archive(&self, old: &Document) -> StoreResult<()> {
         let events = old.get_array("events")?;
         if events.is_empty() {
@@ -192,7 +208,8 @@ impl MongoEventStore {
             self.archive_id(revision)
         } else {
             // Reuse any archive left by an interrupted v0.3.0 rollover.
-            legacy_id(&self.stream, (revision - 1) / PAGE as i64)
+            let bucket = storage_policy::legacy_bucket(revision).ok_or("invalid legacy head")?;
+            legacy_id(&self.stream, bucket)
         };
         self.logs
             .update_one(doc! {"_id": id}, doc! {"$setOnInsert": {"events": events}})
@@ -201,6 +218,7 @@ impl MongoEventStore {
         Ok(())
     }
 
+    // verus-boundary 43b7317cf6ddbfcc035197f9ca854c526ba642cbb8217b9bf29ff48596b208c0 Performs the MongoDB page replacement and decodes its match count.
     async fn replace_page(
         &self,
         filter: Document,
@@ -215,6 +233,7 @@ impl MongoEventStore {
         Ok(self.logs.update_one(filter, update).await?.matched_count == 1)
     }
 
+    // verus-boundary 1ee2031e5f67b88616003b735786e38d1041c5854a9747bb539c024818476f9e Applies archive_prune to MongoDB watermark and archive writes.
     async fn prune_archive(&self, page: Document, through: i64) -> StoreResult<()> {
         let id = doc! {"_id": page.get_document("_id")?};
         let last = page
@@ -225,20 +244,15 @@ impl MongoEventStore {
             .get_i64("revision")?;
         // A delayed rollover can retry its archive upsert after deletion. The
         // watermark keeps that copy invisible and a later prune can reclaim it.
+        let (end, remove_page) = storage_policy::archive_prune(through, last);
         self.logs
-            .update_one(
-                self.head_id(),
-                doc! {"$max": {"prunedThrough": storage_policy::prune_through(through, last)}},
-            )
+            .update_one(self.head_id(), doc! {"$max": {"prunedThrough": end}})
             .await?;
-        if last <= through {
+        if remove_page {
             self.logs.delete_one(id).await?;
         } else {
             self.logs
-                .update_one(
-                    id,
-                    doc! {"$pull": {"events": {"revision": {"$lte": through}}}},
-                )
+                .update_one(id, doc! {"$pull": {"events": {"revision": {"$lte": end}}}})
                 .await?;
         }
         Ok(())
@@ -247,6 +261,7 @@ impl MongoEventStore {
 
 #[async_trait]
 impl EventStore for MongoEventStore {
+    // verus-boundary dc85ead0ebe3b60daa17b90e1ca9bbefea164291555362faeff0d6f727b30c86 Reads and decodes the head projection from MongoDB.
     async fn head(&self) -> StoreResult<i64> {
         let head = self
             .logs
@@ -259,9 +274,10 @@ impl EventStore for MongoEventStore {
         })
     }
 
+    // verus-boundary c3d32e5552611b6de7995ae7ef1f783999bfbb02257776f1da39573b5c875759 Reports payload_fits against measured BSON overhead as a boxed store error.
     fn validate_payload(&self, payload: &str) -> StoreResult<()> {
         let max_payload_bytes = mongo_event_max_payload_bytes(&self.stream);
-        if max_payload_bytes.is_none_or(|max| payload.len() > max) {
+        if !storage_policy::payload_fits(payload.len(), max_payload_bytes) {
             return Err(MongoEventTooLarge {
                 payload_bytes: payload.len(),
                 max_payload_bytes,
@@ -271,12 +287,12 @@ impl EventStore for MongoEventStore {
         Ok(())
     }
 
+    // verus-boundary 0e2810966255e794a37ef66ad1f6337ffe5cf5d3b728801e344c8828bf98314f Issues MongoDB CAS and rollover operations using append_revision and page_room.
     async fn append(&self, expected: i64, payload: &str) -> StoreResult<bool> {
         self.validate_payload(payload)?;
-        if expected < 0 {
+        let Some(revision) = append_revision(expected)? else {
             return Ok(false);
-        }
-        let revision = next_revision(expected).ok_or("stream exhausted")?;
+        };
         let entry = event(revision, payload);
         let mut head = self.head_id();
         head.insert("revision", expected);
@@ -340,13 +356,11 @@ impl EventStore for MongoEventStore {
             .await
     }
 
+    // verus-boundary 7e48ea2e765aaff29fcde352132dff7699908de0031f5477a55dab111eef5057 Executes MongoDB page queries under read_window and visible_revision.
     async fn read(&self, after: i64, through: i64) -> StoreResult<Vec<Record>> {
-        let after = after.max(0);
-        if after >= through {
+        let Some((after, _, last)) = storage_policy::read_window(after, through, 0) else {
             return Ok(Vec::new());
-        }
-        let bucket = after / PAGE as i64;
-        let last = bucket.saturating_add(1).saturating_mul(PAGE as i64);
+        };
         // Read active-page metadata and, if applicable, its events together.
         // An active page moved by a concurrent append is already archived.
         let contains_next = doc! {"$cond": [
@@ -370,16 +384,16 @@ impl EventStore for MongoEventStore {
         let in_range = |event: &Record| {
             storage_policy::visible_revision(after, through, watermark, event.revision)
         };
-        let after = after.max(watermark);
-        if after >= through {
+        let Some((after, bucket, _)) = storage_policy::read_window(after, through, watermark)
+        else {
             return Ok(Vec::new());
-        }
+        };
         if head.contains_key("events") {
             return Ok(Self::entries(head)?.into_iter().filter(in_range).collect());
         }
         if let Some(legacy) = self
             .logs
-            .find_one(doc! {"_id": legacy_id(&self.stream, after / PAGE as i64)})
+            .find_one(doc! {"_id": legacy_id(&self.stream, bucket)})
             .await?
         {
             let entries: Vec<_> = Self::entries(legacy)?
@@ -405,11 +419,13 @@ impl EventStore for MongoEventStore {
         )
     }
 
+    // verus-boundary 7fafaab91aef81663d8b546553d22c1748a6c3ce924a0e9c8c2cb482d4a7a3ae Uses primary majority reads as the MongoDB replay durability barrier.
     async fn read_for_replay(&self, after: i64, through: i64) -> StoreResult<Vec<Record>> {
         // The primary's majority reads already return durable records.
         self.read(after, through).await
     }
 
+    // verus-boundary 848a9b97e8913276d556d8497f299c95884a077fd82978c66f9b89cf5bd59fec Sends bounded MongoDB archive and active-page operations using prune_through and legacy_bucket.
     async fn prune(&self, through: i64) -> StoreResult<bool> {
         if through <= 0 {
             return Ok(false);
@@ -431,9 +447,9 @@ impl EventStore for MongoEventStore {
             };
             let revision = head.get_i64("revision")?;
             let through = storage_policy::prune_through(through, revision);
-            if through == 0 {
+            let Some(last_bucket) = storage_policy::legacy_bucket(through) else {
                 return Ok(false);
-            }
+            };
             let Ok(page_after) = head.get_i64("pageAfter") else {
                 // Move the v0.3.0 active page into its legacy archive before
                 // adding the cleanup watermark to the head.
@@ -449,7 +465,7 @@ impl EventStore for MongoEventStore {
             let legacy = doc! {
                 "_id": {
                     "$gte": legacy_id(&self.stream, 0),
-                    "$lte": legacy_id(&self.stream, (through - 1) / PAGE as i64)
+                    "$lte": legacy_id(&self.stream, last_bucket)
                 },
                 "events.0.revision": &covered
             };

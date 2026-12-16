@@ -1,4 +1,6 @@
 //! Versioned, replaceable query documents. Applications supply fields and indexes.
+pub use crate::recovery_policy::storage_policy::QueryResult;
+use crate::recovery_policy::{command_policy, storage_policy};
 use crate::StoreResult;
 use async_trait::async_trait;
 use mongodb::{
@@ -16,24 +18,17 @@ pub trait ProjectionStore: Send + Sync {
 
 pub struct MongoProjection(pub Collection<Document>);
 
-/// A single read of a versioned projection.
-#[derive(Debug, PartialEq, Eq)]
-pub enum QueryResult<T> {
-    Missing,
-    Behind { revision: i64 },
-    Ready { revision: i64, value: T },
-}
-
 impl MongoProjection {
     /// Read once by ID. A minimum of zero accepts any positive stored revision.
     /// Only application fields are decoded into `T`. Invalid documents return
     /// an error even when their revision is below the requested minimum.
+    // verus-boundary 304433cc027d634634b1688e215fd688794aba3dfdf703f624a6702389922421 Reads a MongoDB document by ID after valid_minimum accepts the requested revision.
     pub async fn get<T: DeserializeOwned>(
         &self,
         id: &str,
         min_revision: i64,
     ) -> StoreResult<QueryResult<T>> {
-        if min_revision < 0 {
+        if !storage_policy::valid_minimum(min_revision) {
             return Err("minimum projection revision cannot be negative".into());
         }
         let row = self.0.find_one(doc! {"_id": id}).await?;
@@ -41,33 +36,32 @@ impl MongoProjection {
     }
 }
 
+// verus-boundary 5e12b49d7f809e89628fa8f6bf6d7d6a2aaafa12112ec896cd3086f5b9219f3f Extracts BSON metadata, checks projection_id and advances, and passes the Serde outcome to query_result.
 fn decode_query<T: DeserializeOwned>(
     id: &str,
     min_revision: i64,
     row: Option<Document>,
 ) -> StoreResult<QueryResult<T>> {
-    let Some(mut row) = row else {
-        return Ok(QueryResult::Missing);
-    };
-    if row.get_str("_id")? != id {
-        return Err("projection ID does not match the requested ID".into());
-    }
-    let revision = row.get_i64("revision")?;
-    if revision <= 0 {
-        return Err("stored projection revision must be positive".into());
-    }
-    row.remove("_id");
-    row.remove("revision");
-    let value = bson::deserialize_from_document(row)?;
-    if revision < min_revision {
-        Ok(QueryResult::Behind { revision })
+    let decoded = if let Some(mut row) = row {
+        if !storage_policy::projection_id(row.get_str("_id")?, id) {
+            return Err("projection ID does not match the requested ID".into());
+        }
+        let revision = row.get_i64("revision")?;
+        if !command_policy::advances(0, revision) {
+            return Err("stored projection revision must be positive".into());
+        }
+        row.remove("_id");
+        row.remove("revision");
+        Some((revision, bson::deserialize_from_document(row)))
     } else {
-        Ok(QueryResult::Ready { revision, value })
-    }
+        None
+    };
+    Ok(storage_policy::query_result(min_revision, decoded)?)
 }
 
 #[async_trait]
 impl ProjectionStore for MongoProjection {
+    // verus-boundary 3ca7755a1d6e3b4ae4f2c6b64727d87d4deb9d89539eec38c1782190b1d583ea Serializes application JSON to BSON and sends the guarded MongoDB projection update.
     async fn put(&self, id: &str, revision: i64, fields: Value) -> StoreResult<()> {
         let mut row = bson::serialize_to_document(&fields)?;
         row.insert("_id", id);
@@ -91,7 +85,8 @@ impl ProjectionStore for MongoProjection {
 pub mod elastic {
     use super::*;
     use crate::recovery_policy::storage_policy::{
-        elastic_receipt, elastic_response, external_version_query, ElasticResponse,
+        elastic_index, elastic_receipt, elastic_response, elastic_version_conflict,
+        external_version_query, ElasticResponse,
     };
     use reqwest::{Client, Url};
 
@@ -102,13 +97,15 @@ pub mod elastic {
 
     impl ElasticsearchProjection {
         /// Use the URL of a concrete index and a client configured with the service credentials.
+        // verus-boundary 5ed7213fec678140e902955ba31f05905952c9ebb2c03a5f5a698d4374f3f19b Extracts URL components for elastic_index and retains the authenticated HTTP client.
         pub fn new(http: Client, index: Url) -> StoreResult<Self> {
-            if !matches!(index.scheme(), "http" | "https")
-                || index.host().is_none()
-                || index.path().trim_matches('/').is_empty()
-                || index.query().is_some()
-                || index.fragment().is_some()
-            {
+            if !elastic_index(
+                index.scheme(),
+                index.host().is_some(),
+                !index.path().trim_matches('/').is_empty(),
+                index.query().is_some(),
+                index.fragment().is_some(),
+            ) {
                 return Err("expected an Elasticsearch index URL".into());
             }
             Ok(Self { http, index })
@@ -117,6 +114,7 @@ pub mod elastic {
 
     #[async_trait]
     impl ProjectionStore for ElasticsearchProjection {
+        // verus-boundary de419c2c17d582ead0f2ff06e295f8179c55b143a60693d173da022c05d2b18e Executes the external_version_query request and decodes JSON for elastic_response, elastic_receipt and elastic_version_conflict.
         async fn put(&self, id: &str, revision: i64, mut fields: Value) -> StoreResult<()> {
             let row = fields.as_object_mut().ok_or("expected a query document")?;
             row.insert("revision".into(), revision.into());
@@ -136,10 +134,11 @@ pub mod elastic {
                 ElasticResponse::Receipt => {
                     let receipt: Value = response.json().await?;
                     if elastic_receipt(
-                        receipt["_id"].as_str() == Some(id),
+                        id,
+                        receipt["_id"].as_str(),
                         receipt["_version"].as_i64(),
                         revision,
-                        matches!(receipt["result"].as_str(), Some("created" | "updated")),
+                        receipt["result"].as_str(),
                     ) {
                         Ok(())
                     } else {
@@ -151,7 +150,7 @@ pub mod elastic {
                 }
                 ElasticResponse::Conflict => {
                     let detail: Value = response.json().await?;
-                    if detail["error"]["type"] == "version_conflict_engine_exception" {
+                    if elastic_version_conflict(detail["error"]["type"].as_str()) {
                         Ok(())
                     } else {
                         Err("Elasticsearch rejected projection update".into())

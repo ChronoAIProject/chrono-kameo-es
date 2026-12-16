@@ -112,10 +112,13 @@
       "acceptance": [
         "The registered Verus operation checks the implementations used by the library and both examples with the pinned toolchain, no cheating and explicit verification boundaries.",
         "Document the property, production entry, proof scope and service or runtime assumptions for each business requirement.",
-        "The pull request and main checks run the registered proof and the four-service contracts for changes to the verified business code."
+        "The pull request and main checks run the registered proof and the four-service contracts for changes to the verified business code.",
+        "Every Rust production function must provide an enforced postcondition in a compiled proof root or an exact, justified external boundary checked by rust-contracts. A new source requires explicit classification. A boundary-only module cannot host unscheduled proof code.",
+        "Both check and contract are required on main. The registered build validates the installed setup and both whole-crate Verus operations before delivery."
       ],
       "evidence": [
-        "https://github.com/ChronoAIProject/chrono-kameo-es/issues/65"
+        "https://github.com/ChronoAIProject/chrono-kameo-es/issues/65",
+        "https://github.com/ChronoAIProject/chrono-kameo-es/issues/90"
       ]
     },
     {
@@ -140,11 +143,13 @@
         "acceptance::order_load_growth_and_restart"
       ],
       "load": [
-        "acceptance::order_load_growth_and_restart"
+        "acceptance::order_load_growth_and_restart",
+        "cqrs::tests::cqrs_measures_commits_projections_and_queries"
       ],
       "recovery": [
         "tests::reconcile_restarts_and_rebuilds_committed_orders",
-        "acceptance::order_load_growth_and_restart"
+        "acceptance::order_load_growth_and_restart",
+        "cqrs::tests::cqrs_replays_abandoned_commands_and_failed_projections"
       ]
     },
     "order_cluster": {
@@ -173,5 +178,48 @@
         "venue::tests::rejoining_reads_the_latest_phase_until_staff_updates_expire"
       ]
     }
+  },
+  "rust_sources": {
+    "external_adapters": [
+      "examples/order.rs",
+      "examples/order/cqrs.rs",
+      "examples/order/instances.rs",
+      "examples/order_cluster.rs",
+      "examples/order_cluster/bench_worker.rs",
+      "examples/order_cluster/benchmark.rs",
+      "examples/order_cluster/broadcast.rs",
+      "examples/order_cluster/cards.rs",
+      "examples/order_cluster/demo.rs",
+      "examples/order_cluster/leaderboard.rs",
+      "examples/order_cluster/live_demo.rs",
+      "examples/order_cluster/network.rs",
+      "examples/order_cluster/presence.rs",
+      "examples/order_cluster/realtime.rs",
+      "examples/order_cluster/tournament.rs",
+      "examples/order_cluster/venue.rs",
+      "examples/order_cluster/watchlist.rs",
+      "src/entity.rs",
+      "src/journal.rs",
+      "src/lib.rs",
+      "src/messaging.rs",
+      "src/mongo.rs",
+      "src/projection.rs",
+      "src/providers.rs",
+      "src/queue/kafka.rs",
+      "src/queue/mod.rs",
+      "src/queue/redis.rs",
+      "src/redis.rs",
+      "src/write_behind.rs"
+    ],
+    "tests": [
+      ".chrono-harness/ci/host_adapters.rs",
+      "examples/order/acceptance.rs",
+      "examples/order/cqrs_tests.rs",
+      "examples/order_cluster/regressions.rs",
+      "examples/order_cluster/regressions/mongo_link.rs",
+      "src/modes_tests.rs",
+      "src/queue/tests.rs",
+      "src/tests.rs"
+    ]
   }
 }

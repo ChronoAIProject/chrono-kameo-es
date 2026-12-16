@@ -39,6 +39,7 @@ mod watchlist;
 #[path = "order_cluster/watchlist_policy.rs"]
 mod watchlist_policy;
 
+use board_policy::{host_name, order_name, valid_name};
 use chrono_kameo_es::{CommandError, Entity, Journal, StoreResult};
 use futures::TryStreamExt;
 use kameo::{
@@ -75,6 +76,7 @@ struct Ship;
 impl Message<Ship> for OrderActor {
     type Reply = Result<i64, String>;
 
+    // verus-boundary 7734ffad8caaade553cd2d69e29c9474b8228de96e91559bf8a5035c4954427d Remote Kameo Ship awaits Entity::execute and serializes the Order::ship result.
     async fn handle(&mut self, _: Ship, _: &mut Context<Self, Self::Reply>) -> Self::Reply {
         self.0
             .execute(Order::ship)
@@ -96,10 +98,12 @@ impl Actor for OrderHost {
     type Args = Self;
     type Error = Infallible;
 
+    // verus-boundary 95b0ed7d33341782442036c2a6eca2748afd0353f49b4b69c9027797c05a945c Kameo Actor startup callback transfers its host and mailbox reference.
     async fn on_start(host: Self, _: ActorRef<Self>) -> Result<Self, Self::Error> {
         Ok(host)
     }
 
+    // verus-boundary 5e36010dae778732f49e36318333096b5dcf0f11455f69b626f037b3471f8eb3 Kameo shutdown awaits retirement of registered actors.
     async fn on_stop(
         &mut self,
         _: WeakActorRef<Self>,
@@ -120,6 +124,7 @@ struct Activate(String);
 impl Message<Activate> for OrderHost {
     type Reply = Result<RemoteActorRef<OrderActor>, String>;
 
+    // verus-boundary 0488e9801cf3a5652807b661c9414bc7516597f3b5f7b6ef58d44fae7dbd68a4 Route Kameo references via activation and await registry publication or teardown.
     async fn handle(
         &mut self,
         Activate(id): Activate,
@@ -160,6 +165,7 @@ struct Score {
 impl Message<Score> for OrderHost {
     type Reply = Result<String, String>;
 
+    // verus-boundary d66127ec265e5d726027f4e76a24e957198e2abeccfada01f016ffb75e2d4820 Remote Score delegates to the MongoDB leaderboard and converts wire errors.
     async fn handle(&mut self, score: Score, _: &mut Context<Self, Self::Reply>) -> Self::Reply {
         leaderboard::score(
             &self.database,
@@ -174,6 +180,7 @@ impl Message<Score> for OrderHost {
     }
 }
 
+// verus-boundary 51b75f3497d20cec62cd631b54aacb6d710d8e48ecadf7c5faa05dc18c5a6fd6 Configure the driver's majority concern, journal and primary selection.
 fn collection(db: &Database, name: &str) -> Collection<Document> {
     let options = CollectionOptions::builder()
         .write_concern(
@@ -189,20 +196,14 @@ fn collection(db: &Database, name: &str) -> Collection<Document> {
     db.collection_with_options(name, options)
 }
 
-fn order_name(id: &str) -> String {
-    format!("order/{id}")
-}
-
-fn host_name(name: &str) -> String {
-    format!("order-host/{name}")
-}
-
+// verus-boundary 6328e568abf36bb30998cef8b9556ea3cb95d980322b09aa3dc702ab185df935 Open the MongoDB journal using the verified order_name.
 fn journal(database: &Database, id: &str) -> StoreResult<Journal> {
     Journal::mongo(database, &order_name(id))
 }
 
 type Members = BTreeMap<String, PeerId>;
 
+// verus-boundary 5b50725f4d789a41da99d0aff93535866aa832a42a93d10c281570a2620317c2 Compute SHA-256 over wire identifiers and feed big-endian words to Owners::consider.
 fn owner<'a>(id: &str, members: &'a Members) -> Option<(&'a str, PeerId)> {
     // Membership is ordered by stable node name. A tied digest selects the last name.
     let mut owners = board_policy::owners();
@@ -225,6 +226,7 @@ fn owner<'a>(id: &str, members: &'a Members) -> Option<(&'a str, PeerId)> {
     owners.selected()
 }
 
+// verus-boundary f83b7e1aeb0cce13db3fcbd8f1f4d028aa5118b85338c619cbdec896c60e6064 Decode libp2p peer IDs, checking membership via add_member and named_member.
 fn parse_members(entries: &[&str], local: (&str, PeerId)) -> StoreResult<Members> {
     let mut members = Members::new();
     for entry in entries {
@@ -243,10 +245,7 @@ fn parse_members(entries: &[&str], local: (&str, PeerId)) -> StoreResult<Members
     Ok(members)
 }
 
-fn valid_name(value: &str) -> bool {
-    board_policy::valid_name(value.as_bytes())
-}
-
+// verus-boundary c5c4c87ae7db11bfd1742fd97e30a1f2a7d3fe28cf5cfbea36d3d5fc97bc4712 Consume Kameo discovery replies until a remote reference passes the peer filter.
 async fn find<A>(
     name: String,
     accept: impl Fn(&PeerId) -> bool,
@@ -263,6 +262,7 @@ where
     Ok(None)
 }
 
+// verus-boundary 6f1860847ca271947bd41ffffc6f991a16268522506324c5b373622d84d29ebc Resolve the SHA-256 owner against the live Kameo registry.
 async fn selected_host(id: &str, members: &Members) -> StoreResult<RemoteActorRef<OrderHost>> {
     let (name, peer) = owner(id, members).ok_or("no configured members")?;
     find::<OrderHost>(host_name(name), |found| *found == peer)
@@ -270,6 +270,7 @@ async fn selected_host(id: &str, members: &Members) -> StoreResult<RemoteActorRe
         .ok_or_else(|| format!("selected node {name} is unavailable").into())
 }
 
+// verus-boundary 05f1c57bcee5d3217227b197df587ac10bedcf3aec9daa6b43fe7f90d84eb710 Query registered peers via configured_peer or send the remote Activate request.
 async fn route(
     id: &str,
     members: &Members,
@@ -290,6 +291,7 @@ async fn route(
     Ok(("activate", actor))
 }
 
+// verus-boundary eeb68fbebada5d32f06bb762286af2fb53cdf7ea7df14507d760b40fc3a74848 Send Ship and print the remote actor identity and handler result.
 async fn ship(id: &str, members: &Members) -> StoreResult<()> {
     let (route, actor) = route(id, members).await?;
     let actor_id = actor.id();
@@ -307,6 +309,7 @@ async fn ship(id: &str, members: &Members) -> StoreResult<()> {
     Ok(())
 }
 
+// verus-boundary 34c4cab23027a126b20cc51f78ce7f7c6da2f86172f2ff0f43d80756993cb694 Parse the terminal score fields and print the remote result.
 async fn submit_score(
     season: &str,
     result: &str,
@@ -324,6 +327,7 @@ async fn submit_score(
     Ok(())
 }
 
+// verus-boundary 886dfda1fd0b60f8920e01fb5a6fb42f02cc288cf2ff83ff75170999facde4af Discover and ask the remote host for the leaderboard stream.
 async fn route_score(score: &Score, members: &Members) -> StoreResult<String> {
     let host = selected_host(
         &leaderboard::stream_name(&score.season, &score.result),
@@ -336,12 +340,14 @@ async fn route_score(score: &Score, members: &Members) -> StoreResult<String> {
     })?)
 }
 
+// verus-boundary addc6ad13ab03c3d80311afd29201bf9ec4b6a0a66bcac5037230ff7e9322c60 Await MongoDB ranking and encode the command reply as JSON.
 async fn show_top(database: &Database, season: &str, limit: &str) -> StoreResult<()> {
     let rows = leaderboard::top(database, season, limit.parse()?).await?;
     println!("top={}", serde_json::to_string(&rows)?);
     Ok(())
 }
 
+// verus-boundary e4b834ea4d4df437894feec61375c5593ed8a9a05135e2e2bed734fcb9b529f9 Manage Viewer mailbox lifetime and await the final flush and shutdown.
 async fn run(name: &str, peer: PeerId, database: Database) -> StoreResult<()> {
     let viewer = Viewer::spawn(Viewer::new(peer, database.clone()));
     let result = serve(name, peer, &database, &viewer).await;
@@ -352,6 +358,7 @@ async fn run(name: &str, peer: PeerId, database: Database) -> StoreResult<()> {
     flushed.map(drop)
 }
 
+// verus-boundary fccb479c03e8059a5556335e433de78ee887a6e78594c267d2254f9a5ea3c21e Convert Kameo transport and handler errors to command replies.
 async fn view_reply(viewer: &ActorRef<Viewer>, request: View) -> StoreResult<String> {
     Ok(viewer.ask(request).await.map_err(|error| match error {
         kameo::error::SendError::HandlerError(message) => message,
@@ -359,6 +366,7 @@ async fn view_reply(viewer: &ActorRef<Viewer>, request: View) -> StoreResult<Str
     })?)
 }
 
+// verus-boundary d7337577b32293a0aabe016fb44732aa55b3a717536defddf8676d6e7381a504 Read command frames, dispatch database or actor operations and flush stdout.
 async fn serve(
     name: &str,
     peer: PeerId,
@@ -432,6 +440,7 @@ async fn serve(
 }
 
 #[tokio::main]
+// verus-boundary 6d187c0feda945b1ba1a40deaa4a7caccb51c4a111c7ee836de3b474f7414f64 Tokio entry reads environment and routes CLI modes, validating live samples via deliveries.
 async fn main() -> StoreResult<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let uri = std::env::var("MONGODB_URI").map_err(|error| format!("MONGODB_URI: {error}"))?;
@@ -449,9 +458,7 @@ async fn main() -> StoreResult<()> {
             [count] => count.parse()?,
             _ => return Err("usage: order_cluster realtime [SAMPLES]".into()),
         };
-        if !(1..=10_000).contains(&samples) {
-            return Err("samples must be in 1..=10000".into());
-        }
+        live_policy::deliveries(samples).ok_or("samples must be in 1..=10000")?;
         std::env::var("REDIS_URL").map_err(|error| format!("REDIS_URL: {error}"))?;
         live_demo::run(&uri, samples)
     } else if args == ["tournament"] {
@@ -463,6 +470,7 @@ async fn main() -> StoreResult<()> {
     }
 }
 
+// verus-boundary d9d623255f6711ea71a53318a2ec561b2f889aef54db2a951d463bb7dda0cd82 Initialize MongoDB, libp2p and Kameo and await their shutdown.
 async fn run_node(args: &[String], mongo_uri: &str) -> StoreResult<()> {
     let [name, listen, seeds @ ..] = args else {
         return Err("usage: order_cluster [NODE LISTEN_MULTIADDR [SEED_MULTIADDR ...]]".into());

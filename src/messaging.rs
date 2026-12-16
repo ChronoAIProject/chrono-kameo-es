@@ -6,7 +6,8 @@
 //! local fsync only. Keep the stream and group state out of eviction and retain
 //! entries until every required group has processed them. XACK does not trim.
 
-use crate::{recovery_policy::storage_policy, StoreResult};
+use crate::recovery_policy::storage_policy::{self, ClaimStep, GroupError};
+use crate::StoreResult;
 use ::redis::{
     aio::{ConnectionManager, ConnectionManagerConfig},
     streams::{StreamAutoClaimReply, StreamReadReply},
@@ -31,6 +32,7 @@ pub struct Delivery<T> {
     id: String,
 }
 
+// verus-boundary 5677104f33e572173673fe9d5d2178317e019266bfceaa2362dd43a5cf3f82e5 Sends the write and WAITAOF on one connection and passes their reply to aof_durable.
 async fn persist<R: FromRedisValue>(
     mut conn: ConnectionManager,
     pipeline: &mut Pipeline,
@@ -51,6 +53,7 @@ async fn persist<R: FromRedisValue>(
 }
 
 impl<T> RedisStream<T> {
+    // verus-boundary 08487b46fe674a309ee7ddad8fa56e8bcfdffdefe4c86976527471844193e9bd Creates the Redis connection manager and binds the caller's stream key.
     pub async fn connect(url: &str, key: &str) -> StoreResult<Self> {
         let client = ::redis::Client::open(url).map_err(|_| "invalid Redis stream URL")?;
         let config = ConnectionManagerConfig::new()
@@ -64,6 +67,7 @@ impl<T> RedisStream<T> {
     }
 
     /// Append a JSON message and return its Redis stream ID.
+    // verus-boundary c063fbd477de6511390d011483343457762e91e0dd3b7163d800b5af0540ab88 Serializes the application message and returns the durable XADD reply.
     pub async fn publish(&self, message: &T) -> StoreResult<String>
     where
         T: Serialize,
@@ -82,6 +86,7 @@ impl<T> RedisStream<T> {
 
     /// Claim one idle entry before reading new messages. New groups start at 0.
     /// Set `min_idle` above normal processing time to limit duplicate work.
+    // verus-boundary 833f0c097db1f4d218f2b0076e8d078c99026942226242ef0d476060f68578ff Issues Redis group operations under claim_idle_ms, group_error and claim_step and decodes JSON.
     pub async fn receive(
         &self,
         group: &str,
@@ -91,7 +96,7 @@ impl<T> RedisStream<T> {
     where
         T: DeserializeOwned,
     {
-        let idle_ms = i64::try_from(min_idle.as_nanos().div_ceil(1_000_000))?;
+        let idle_ms = i64::try_from(storage_policy::claim_idle_ms(min_idle.as_nanos()))?;
         let mut conn = self.conn.clone();
         let claim = |cursor: &str| {
             let mut cmd = ::redis::cmd("XAUTOCLAIM");
@@ -105,7 +110,7 @@ impl<T> RedisStream<T> {
             cmd
         };
         let mut page: StreamAutoClaimReply = match claim("0-0").query_async(&mut conn).await {
-            Err(err) if err.code() == Some("NOGROUP") => {
+            Err(err) if matches!(storage_policy::group_error(err.code()), GroupError::Missing) => {
                 let created = ::redis::cmd("XGROUP")
                     .arg("CREATE")
                     .arg(&self.key)
@@ -115,7 +120,10 @@ impl<T> RedisStream<T> {
                     .query_async::<()>(&mut conn)
                     .await;
                 if let Err(err) = created {
-                    if err.code() != Some("BUSYGROUP") {
+                    if !matches!(
+                        storage_policy::group_error(err.code()),
+                        GroupError::AlreadyExists
+                    ) {
                         return Err(err.into());
                     }
                 }
@@ -125,34 +133,37 @@ impl<T> RedisStream<T> {
         };
         // COUNT 1 can scan ten active entries and return only a continuation.
         // A short-lived consumer must still be able to reach the next page.
-        loop {
-            if !page.deleted_ids.is_empty() || page.invalid_entries {
-                return Err("Redis stream lost pending entries before acknowledgement".into());
-            }
-            if !page.claimed.is_empty() || page.next_stream_id == "0-0" {
-                break;
-            }
-            page = claim(&page.next_stream_id).query_async(&mut conn).await?;
-        }
-        let entry = match page.claimed.pop() {
-            Some(entry) => entry,
-            None => {
-                let reply: Option<StreamReadReply> = ::redis::cmd("XREADGROUP")
-                    .arg("GROUP")
-                    .arg(group)
-                    .arg(consumer)
-                    .arg("COUNT")
-                    .arg(1)
-                    .arg("STREAMS")
-                    .arg(&self.key)
-                    .arg(">")
-                    .query_async(&mut conn)
-                    .await?;
-                let Some(entry) = reply.and_then(|r| r.keys.into_iter().flat_map(|k| k.ids).next())
-                else {
-                    return Ok(None);
-                };
-                entry
+        let entry = loop {
+            match storage_policy::claim_step(
+                page.deleted_ids.len(),
+                page.invalid_entries,
+                page.claimed.pop(),
+                &page.next_stream_id,
+            ) {
+                ClaimStep::Lost => {
+                    return Err("Redis stream lost pending entries before acknowledgement".into());
+                }
+                ClaimStep::Deliver(entry) => break entry,
+                ClaimStep::Continue(cursor) => page = claim(cursor).query_async(&mut conn).await?,
+                ClaimStep::ReadNew => {
+                    let reply: Option<StreamReadReply> = ::redis::cmd("XREADGROUP")
+                        .arg("GROUP")
+                        .arg(group)
+                        .arg(consumer)
+                        .arg("COUNT")
+                        .arg(1)
+                        .arg("STREAMS")
+                        .arg(&self.key)
+                        .arg(">")
+                        .query_async(&mut conn)
+                        .await?;
+                    let Some(entry) =
+                        reply.and_then(|r| r.keys.into_iter().flat_map(|k| k.ids).next())
+                    else {
+                        return Ok(None);
+                    };
+                    break entry;
+                }
             }
         };
         let body: Vec<u8> = entry.get("message").ok_or("missing Redis stream message")?;
@@ -168,6 +179,7 @@ impl<T> RedisStream<T> {
 
 impl<T> Delivery<T> {
     /// Confirm this entry for its original group after processing succeeds.
+    // verus-boundary 6008cfaaec15c2c1c2be29734a163e2f2e5ada4f92646a40a7649eb11375de0d Sends XACK for this stream, group and ID and checks the durable reply with removed_one.
     pub async fn acknowledge(self) -> StoreResult<()> {
         let removed = persist(
             self.conn,

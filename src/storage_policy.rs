@@ -6,8 +6,8 @@ use vstd::{laws_eq::obeys_concrete_eq, prelude::*, string::StringSliceAdditional
 #[cfg_attr(verus_keep_ghost, verus_spec(accepted =>
     ensures
         accepted == (old(queue)@.len() < capacity),
-        accepted ==> queue@ == old(queue)@.push(item) && queue@.len() <= capacity,
-        !accepted ==> queue@ == old(queue)@
+        accepted ==> final(queue)@ == old(queue)@.push(item) && final(queue)@.len() <= capacity,
+        !accepted ==> final(queue)@ == old(queue)@
 ))]
 pub(crate) fn enqueue<T>(queue: &mut VecDeque<T>, capacity: usize, item: T) -> bool {
     if queue.len() >= capacity {
@@ -17,25 +17,32 @@ pub(crate) fn enqueue<T>(queue: &mut VecDeque<T>, capacity: usize, item: T) -> b
     true
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(removed =>
+#[cfg_attr(verus_keep_ghost, verus_spec(capacity =>
     ensures
-        removed == (old(queue)@.len() > 0 && record_matches && receipt_matches),
-        removed ==> queue@ == old(queue)@.subrange(1, old(queue)@.len() as int),
-        !removed ==> queue@ == old(queue)@
+        capacity > 0,
+        waiting < usize::MAX ==> capacity as int == waiting as int + 1,
+        waiting == usize::MAX ==> capacity == waiting
 ))]
-pub(crate) fn acknowledge_front<T>(
-    queue: &mut VecDeque<T>,
-    record_matches: bool,
-    receipt_matches: bool,
-) -> bool {
-    receipt_matches_front(record_matches, receipt_matches) && queue.pop_front().is_some()
+pub(crate) fn writer_capacity(waiting: usize) -> usize {
+    waiting.saturating_add(1)
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(matches =>
-    ensures matches == (record_matches && receipt_matches)
+#[cfg_attr(verus_keep_ghost, verus_spec(removed =>
+    requires obeys_concrete_eq::<T>(),
+    ensures
+        removed == (old(queue)@.len() > 0 && old(queue)@[0] == *record && receipt_matches),
+        removed ==> final(queue)@ == old(queue)@.subrange(1, old(queue)@.len() as int),
+        !removed ==> final(queue)@ == old(queue)@
 ))]
-pub(crate) fn receipt_matches_front(record_matches: bool, receipt_matches: bool) -> bool {
-    record_matches && receipt_matches
+pub(crate) fn acknowledge_front<T: Eq>(
+    queue: &mut VecDeque<T>,
+    record: &T,
+    receipt_matches: bool,
+) -> bool {
+    match (receipt_matches, queue.len()) {
+        (false, _) | (_, 0) => false,
+        (true, _) => pending_matches(Some(&queue[0]), record) && queue.pop_front().is_some(),
+    }
 }
 
 /// Both brokers bind an acknowledgement to the actual pending delivery, including its payload.
@@ -49,6 +56,86 @@ pub(crate) fn pending_matches<D: Eq>(pending: Option<&D>, requested: &D) -> bool
     match pending {
         Some(actual) => *actual == *requested,
         None => false,
+    }
+}
+
+/// Round up so a fractional millisecond cannot shorten the idle lease.
+/// The Redis adapter checks the signed wire range before issuing XAUTOCLAIM.
+#[cfg_attr(verus_keep_ghost, verus_spec(ms =>
+    ensures
+        (ms == 0) == (nanos == 0),
+        nanos <= ms as int * 1_000_000,
+        (ms as int - 1) * 1_000_000 < nanos,
+        (ms <= i64::MAX as u128) == (nanos <= i64::MAX as int * 1_000_000)
+))]
+pub(crate) fn claim_idle_ms(nanos: u128) -> u128 {
+    if nanos == 0 {
+        0
+    } else {
+        (nanos - 1) / 1_000_000 + 1
+    }
+}
+
+pub(crate) enum GroupError {
+    Missing,
+    AlreadyExists,
+    Other,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(kind =>
+    ensures
+        (kind is Missing) == (code.is_some() && code.unwrap()@ == "NOGROUP"@),
+        (kind is AlreadyExists) == (code.is_some() && code.unwrap()@ == "BUSYGROUP"@),
+        (kind is Other) == (code.is_none() ||
+            (code.unwrap()@ != "NOGROUP"@ && code.unwrap()@ != "BUSYGROUP"@))
+))]
+pub(crate) fn group_error(code: Option<&str>) -> GroupError {
+    let Some(code) = code else {
+        return GroupError::Other;
+    };
+    if code == "NOGROUP" {
+        GroupError::Missing
+    } else if code == "BUSYGROUP" {
+        GroupError::AlreadyExists
+    } else {
+        GroupError::Other
+    }
+}
+
+pub(crate) enum ClaimStep<'a, T> {
+    Lost,
+    Deliver(T),
+    Continue(&'a str),
+    ReadNew,
+}
+
+/// Only a clean, exhausted scan with no claimed entry permits XREADGROUP.
+#[cfg_attr(verus_keep_ghost, verus_spec(step =>
+    ensures
+        (step is Lost) == (deleted > 0 || invalid),
+        (step is Deliver) == (deleted == 0 && !invalid && claimed.is_some()),
+        (step is Continue) == (deleted == 0 && !invalid && claimed.is_none() && cursor@ != "0-0"@),
+        (step is ReadNew) == (deleted == 0 && !invalid && claimed.is_none() && cursor@ == "0-0"@),
+        match step {
+            ClaimStep::Deliver(entry) => claimed == Some(entry),
+            ClaimStep::Continue(next) => next == cursor,
+            ClaimStep::Lost | ClaimStep::ReadNew => true,
+        }
+))]
+pub(crate) fn claim_step<T>(
+    deleted: usize,
+    invalid: bool,
+    claimed: Option<T>,
+    cursor: &str,
+) -> ClaimStep<'_, T> {
+    if deleted > 0 || invalid {
+        ClaimStep::Lost
+    } else if let Some(entry) = claimed {
+        ClaimStep::Deliver(entry)
+    } else if cursor == "0-0" {
+        ClaimStep::ReadNew
+    } else {
+        ClaimStep::Continue(cursor)
     }
 }
 
@@ -170,6 +257,39 @@ pub(crate) fn aof_durable(local: u32, replicas: u32, required: u32) -> bool {
     local == 1 && replicas >= required
 }
 
+/// Only an exact XRANGE match is followed by a write on the WAITAOF connection.
+#[cfg_attr(verus_keep_ghost, verus_spec(script =>
+    ensures script.spec_bytes() ==
+        "local row = redis.call('XRANGE',KEYS[1],ARGV[1],ARGV[1])\nif #row ~= 1 or row[1][2][1] ~= 'payload' or row[1][2][2] ~= ARGV[2] then return 0 end\nredis.call('SET',KEYS[2],'1','PX',60000)\nreturn 1".spec_bytes()
+))]
+pub(crate) fn confirm_script() -> &'static str {
+    concat!(
+        "local row = redis.call('XRANGE',KEYS[1],ARGV[1],ARGV[1])\n",
+        "if #row ~= 1 or row[1][2][1] ~= 'payload' or row[1][2][2] ~= ARGV[2] then return 0 end\n",
+        "redis.call('SET',KEYS[2],'1','PX',60000)\n",
+        "return 1"
+    )
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(reply =>
+    ensures
+        (reply == Some(true)) == (same && local == 1 && replicas >= required),
+        (reply == Some(false)) == !same,
+        reply.is_none() == (same && (local != 1 || replicas < required))
+))]
+pub(crate) fn confirmation_reply(
+    same: bool,
+    local: u32,
+    replicas: u32,
+    required: u32,
+) -> Option<bool> {
+    if same && !aof_durable(local, replicas, required) {
+        None
+    } else {
+        Some(same)
+    }
+}
+
 pub(crate) enum AppendReply {
     Durable,
     Conflict,
@@ -237,12 +357,140 @@ pub(crate) fn batch_end(first: i64, through: i64, limit: usize) -> Option<i64> {
     }
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(more =>
+    ensures more == (store_has_more || end < through)
+))]
+pub(crate) fn prune_again(store_has_more: bool, end: i64, through: i64) -> bool {
+    store_has_more || end < through
+}
+
+pub(crate) enum TrimRecord {
+    Last,
+    First,
+    Lookup(i64),
+}
+
+/// XRANGE and XREVRANGE may straddle a concurrent prune. Reuse an observed
+/// record only when it already identifies the end of the eligible prefix.
+#[cfg_attr(verus_keep_ghost, verus_spec(plan =>
+    ensures
+        plan.is_some() == (0 < first <= through && limit > 0),
+        plan.is_some() ==> ({
+            let (more, record) = plan.unwrap();
+            let end = if first as int + limit as int - 1 < through {
+                first as int + limit as int - 1
+            } else { through as int };
+            more == (last > end) && match record {
+                TrimRecord::Last => last <= end,
+                TrimRecord::First => last > end && end == first,
+                TrimRecord::Lookup(at) => last > end && first < at <= through && at == end,
+            }
+        })
+))]
+pub(crate) fn trim_record(
+    first: i64,
+    last: i64,
+    through: i64,
+    limit: usize,
+) -> Option<(bool, TrimRecord)> {
+    let end = batch_end(first, through, limit)?;
+    let record = if last <= end {
+        TrimRecord::Last
+    } else if first == end {
+        TrimRecord::First
+    } else {
+        TrimRecord::Lookup(end)
+    };
+    Some((last > end, record))
+}
+
 /// Inclusive watermark shared by archive deletion and active-page pruning.
 #[cfg_attr(verus_keep_ghost, verus_spec(cut =>
     ensures cut <= requested && cut <= last && (cut == requested || cut == last)
 ))]
 pub(crate) fn prune_through(requested: i64, last: i64) -> i64 {
     requested.min(last)
+}
+
+/// Pin the watermark and the kind of archive update to the same endpoint.
+#[cfg_attr(verus_keep_ghost, verus_spec(plan =>
+    ensures
+        plan.0 <= through && plan.0 <= last,
+        plan.1 == (last <= through),
+        plan.1 ==> plan.0 == last,
+        !plan.1 ==> plan.0 == through && plan.0 < last
+))]
+pub(crate) fn archive_prune(through: i64, last: i64) -> (i64, bool) {
+    let end = prune_through(through, last);
+    (end, end == last)
+}
+
+pub const PAGE: usize = 256;
+
+#[cfg_attr(verus_keep_ghost, verus_spec(bound =>
+    ensures bound == (stored@ == expected@)
+))]
+pub(crate) fn bound_to_store(stored: &str, expected: &str) -> bool {
+    stored == expected
+}
+
+/// Legacy buckets cover revisions (bucket * PAGE, (bucket + 1) * PAGE].
+#[cfg_attr(verus_keep_ghost, verus_spec(bucket =>
+    ensures
+        bucket.is_some() == (revision > 0),
+        bucket.is_some() ==> 0 <= bucket.unwrap() &&
+            bucket.unwrap() as int * (PAGE as int) < revision <= (bucket.unwrap() as int + 1) * PAGE as int
+))]
+pub(crate) fn legacy_bucket(revision: i64) -> Option<i64> {
+    if revision <= 0 {
+        return None;
+    }
+    Some((revision - 1) / PAGE as i64)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(window =>
+    ensures
+        window.is_some() == (0 < through && after < through && watermark < through),
+        window.is_some() ==> ({
+            let (start, bucket, last) = window.unwrap();
+            0 <= start < through && start >= after && start >= watermark &&
+            (start == 0 || start == after || start == watermark) &&
+            bucket as int == start as int / PAGE as int &&
+            start < last && (last as int) <= start as int + PAGE as int &&
+            last as int == if (start as int / PAGE as int + 1) * PAGE as int > i64::MAX {
+                i64::MAX as int
+            } else { (start as int / PAGE as int + 1) * PAGE as int }
+        })
+))]
+pub(crate) fn read_window(after: i64, through: i64, watermark: i64) -> Option<(i64, i64, i64)> {
+    let start = after.max(0).max(watermark);
+    if start >= through {
+        return None;
+    }
+    let bucket = start / PAGE as i64;
+    let last = if bucket >= i64::MAX / PAGE as i64 {
+        i64::MAX
+    } else {
+        (bucket + 1) * PAGE as i64
+    };
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(bucket as int * PAGE as int <= start < (bucket as int + 1) * PAGE as int);
+        assert(bucket as int == start as int / PAGE as int);
+        assert(start < last);
+        assert(last as int <= start as int + PAGE as int);
+    }
+    Some((start, bucket, last))
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(valid =>
+    ensures valid == (maximum.is_some() && bytes <= maximum.unwrap())
+))]
+pub(crate) fn payload_fits(bytes: usize, maximum: Option<usize>) -> bool {
+    match maximum {
+        Some(max) => bytes <= max,
+        None => false,
+    }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(visible =>
@@ -256,6 +504,73 @@ pub(crate) fn visible_revision(after: i64, through: i64, watermark: i64, revisio
 verus! {
     pub open spec fn stored_within_bound(stored: i64, predicate: Option<(&str, i64)>) -> bool {
         predicate.is_some() && predicate.unwrap().0@ == "$lte"@ && stored <= predicate.unwrap().1
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(valid => ensures valid == (minimum >= 0)))]
+pub(crate) fn valid_minimum(minimum: i64) -> bool {
+    minimum >= 0
+}
+
+pub(crate) enum ProjectionAction {
+    Behind,
+    Empty,
+    Put,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(action =>
+    ensures
+        (action is Behind) == (minimum < 0 || revision < minimum),
+        (action is Empty) == (minimum == 0 && revision == 0),
+        (action is Put) == (0 <= minimum <= revision && revision > 0)
+))]
+pub(crate) fn projection_action(revision: i64, minimum: i64) -> ProjectionAction {
+    if !valid_minimum(minimum) || revision < minimum {
+        ProjectionAction::Behind
+    } else if revision == 0 {
+        ProjectionAction::Empty
+    } else {
+        ProjectionAction::Put
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(matches => ensures matches == (stored@ == requested@)))]
+pub(crate) fn projection_id(stored: &str, requested: &str) -> bool {
+    stored == requested
+}
+
+/// A single read of a versioned projection.
+#[derive(Debug, PartialEq, Eq)]
+pub enum QueryResult<T> {
+    Missing,
+    Behind { revision: i64 },
+    Ready { revision: i64, value: T },
+}
+
+/// Decode even a stale row. Its decoding error takes precedence over lag.
+#[cfg_attr(verus_keep_ghost, verus_spec(answer =>
+    ensures match row {
+        None => answer == Ok::<QueryResult<T>, E>(QueryResult::Missing),
+        Some((_, Err(error))) => answer == Err::<QueryResult<T>, E>(error),
+        Some((revision, Ok(value))) => if revision < minimum {
+            answer == Ok::<QueryResult<T>, E>(QueryResult::Behind { revision })
+        } else {
+            answer == Ok::<QueryResult<T>, E>(QueryResult::Ready { revision, value })
+        },
+    }
+))]
+pub(crate) fn query_result<T, E>(
+    minimum: i64,
+    row: Option<(i64, Result<T, E>)>,
+) -> Result<QueryResult<T>, E> {
+    let Some((revision, decoded)) = row else {
+        return Ok(QueryResult::Missing);
+    };
+    let value = decoded?;
+    if revision < minimum {
+        Ok(QueryResult::Behind { revision })
+    } else {
+        Ok(QueryResult::Ready { revision, value })
     }
 }
 
@@ -286,7 +601,7 @@ pub(crate) fn page_room(limit: usize, overhead: usize, payload: usize) -> Option
         .checked_sub(2)
 }
 
-#[cfg(any(feature = "kafka", verus_keep_ghost))]
+#[cfg_attr(not(feature = "kafka"), allow(dead_code))]
 #[cfg_attr(verus_keep_ghost, verus_spec(available =>
     ensures
         available.is_some() == (0 <= low <= offset <= high),
@@ -301,7 +616,7 @@ pub(crate) fn kafka_available(low: i64, high: i64, offset: i64) -> Option<bool> 
     }
 }
 
-#[cfg(any(feature = "kafka", verus_keep_ghost))]
+#[cfg_attr(not(feature = "kafka"), allow(dead_code))]
 #[cfg_attr(verus_keep_ghost, verus_spec(accepted =>
     ensures accepted == (actual == expected && match key {
         Some(k) => k@ == stream@,
@@ -333,11 +648,11 @@ pub(crate) fn expected_message(
         i += 1;
     }
     #[cfg(verus_keep_ghost)]
-    proof! { assert(bytes@ =~= stream@); }
+    proof! { vstd::assert_seqs_equal!(bytes@, stream@); }
     true
 }
 
-#[cfg(any(feature = "elasticsearch", verus_keep_ghost))]
+#[cfg_attr(not(feature = "elasticsearch"), allow(dead_code))]
 #[cfg_attr(verus_keep_ghost, verus_spec(params =>
     ensures params[0] == ("version", version), params[1] == ("version_type", "external")
 ))]
@@ -345,7 +660,7 @@ pub(crate) fn external_version_query(version: &str) -> [(&str, &str); 2] {
     [("version", version), ("version_type", "external")]
 }
 
-#[cfg(any(feature = "elasticsearch", verus_keep_ghost))]
+#[cfg_attr(not(feature = "elasticsearch"), allow(dead_code))]
 pub(crate) enum ElasticResponse {
     Receipt,
     Conflict,
@@ -353,7 +668,7 @@ pub(crate) enum ElasticResponse {
     HttpError,
 }
 
-#[cfg(any(feature = "elasticsearch", verus_keep_ghost))]
+#[cfg_attr(not(feature = "elasticsearch"), allow(dead_code))]
 #[cfg_attr(verus_keep_ghost, verus_spec(action =>
     ensures
         (action is Redirect) == !same_url,
@@ -373,15 +688,47 @@ pub(crate) fn elastic_response(same_url: bool, status: u16) -> ElasticResponse {
     }
 }
 
-#[cfg(any(feature = "elasticsearch", verus_keep_ghost))]
+#[cfg_attr(not(feature = "elasticsearch"), allow(dead_code))]
 #[cfg_attr(verus_keep_ghost, verus_spec(confirmed =>
-    ensures confirmed == (same_id && received == Some(requested) && created_or_updated)
+    ensures confirmed == (received_id.is_some() && received_id.unwrap()@ == id@ &&
+        received == Some(requested) && result.is_some() &&
+        (result.unwrap()@ == "created"@ || result.unwrap()@ == "updated"@))
 ))]
 pub(crate) fn elastic_receipt(
-    same_id: bool,
+    id: &str,
+    received_id: Option<&str>,
     received: Option<i64>,
     requested: i64,
-    created_or_updated: bool,
+    result: Option<&str>,
 ) -> bool {
-    same_id && received == Some(requested) && created_or_updated
+    let (Some(actual), Some(result)) = (received_id, result) else {
+        return false;
+    };
+    actual == id && received == Some(requested) && (result == "created" || result == "updated")
+}
+
+#[cfg_attr(not(feature = "elasticsearch"), allow(dead_code))]
+#[cfg_attr(verus_keep_ghost, verus_spec(ignored =>
+    ensures ignored == (error.is_some() && error.unwrap()@ == "version_conflict_engine_exception"@)
+))]
+pub(crate) fn elastic_version_conflict(error: Option<&str>) -> bool {
+    match error {
+        Some(kind) => kind == "version_conflict_engine_exception",
+        None => false,
+    }
+}
+
+#[cfg_attr(not(feature = "elasticsearch"), allow(dead_code))]
+#[cfg_attr(verus_keep_ghost, verus_spec(valid =>
+    ensures valid == ((scheme@ == "http"@ || scheme@ == "https"@) &&
+        host && index && !query && !fragment)
+))]
+pub(crate) fn elastic_index(
+    scheme: &str,
+    host: bool,
+    index: bool,
+    query: bool,
+    fragment: bool,
+) -> bool {
+    (scheme == "http" || scheme == "https") && host && index && !query && !fragment
 }

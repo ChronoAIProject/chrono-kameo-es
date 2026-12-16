@@ -1,7 +1,7 @@
 //! Redis presence and non-replayed broadcasts across three running application nodes.
 use super::{
-    benchmark::percentile,
     demo::{self, Node, Ready},
+    live_policy::{deliveries, percentile},
 };
 use chrono_kameo_es::StoreResult;
 use mongodb::bson::oid::ObjectId;
@@ -11,6 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+// verus-boundary 9fd601c78bd792a8d3dbe6b4e9716aa138b41c3251c73376770991cede8b45a7 Create a unique BSON season, run local peers and serialize the latency report.
 pub(super) fn run(uri: &str, samples: usize) -> StoreResult<()> {
     let nodes = demo::start_local(uri)?;
     let season = format!("live-{}", ObjectId::new());
@@ -30,11 +31,13 @@ pub(super) struct Report {
     p99_ns: u64,
 }
 
+// verus-boundary feb079188b256cbc19437df0a5507b6078d855775db7c96bf1aa750cb00faab7 Exchange Redis-backed node commands and time paired deliveries with the OS clock.
 pub(super) fn exercise(
     mut nodes: Vec<(Node, Ready)>,
     season: &str,
     samples: usize,
 ) -> StoreResult<Report> {
+    let deliveries = deliveries(samples).ok_or("samples must be in 1..=10000")?;
     let [(publisher, _), (west, _), (north, _)] = nodes.as_mut_slice() else {
         return Err("expected three live peers".into());
     };
@@ -122,7 +125,7 @@ pub(super) fn exercise(
     latencies.sort_unstable();
     let report = Report {
         broadcasts: samples,
-        deliveries: samples * 2,
+        deliveries,
         wall_ns: elapsed.as_nanos().try_into()?,
         broadcasts_per_second: samples as f64 / elapsed.as_secs_f64(),
         p50_ns: percentile(&latencies, 50),

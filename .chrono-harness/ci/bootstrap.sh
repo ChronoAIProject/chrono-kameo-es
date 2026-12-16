@@ -15,14 +15,10 @@ if ! command -v mise >/dev/null 2>&1; then
     printf '%s\n' "$manager_dir" >> "${GITHUB_PATH:?missing Actions path file}"
 fi
 
-case "$#:${1:-}" in
-    0:) verified= ;;
-    2:--verified) verified=${2:?missing verified tool directory} ;;
-    *) echo 'expected no arguments or --verified DIRECTORY' >&2; exit 2 ;;
-esac
+[ "$#" -eq 0 ] || { echo 'expected no arguments' >&2; exit 2; }
 programs=$(jq -er '.tools[].program | select(startswith(".chrono-harness/bin/"))' .chrono-harness/config.json)
 [ -n "$programs" ] || { echo "Missing registered host tools." >&2; exit 2; }
-if [ -z "$verified" ] && [ "${GITHUB_ACTIONS:-}" = true ]; then
+if [ "${GITHUB_ACTIONS:-}" = true ]; then
     mise trust
     # Verus needs the pinned Rust toolchain. Bind the host programs from its check profile.
     set -- rust http:verus http:chrono-diagnostics
@@ -50,19 +46,11 @@ while IFS= read -r program; do
         echo "A file already occupies the registered tool path: $program" >&2
         exit 1
     fi
-    if [ -z "$verified" ]; then
-        installed=$(mise which "$name")
-    elif [ -f "$verified/$name.path" ]; then
-        installed=$(cat "$verified/$name.path")
-    else
-        # A disabled tool has no entry in this installation.
-        if [ -L "$program" ]; then rm "$program"; fi
-        continue
-    fi
+    installed=$(mise which "$name")
     ln -sfn "$installed" "$program"
 done <<EOF
 $programs
 EOF
-if [ -z "$verified" ] && [ -n "${GITHUB_PATH:-}" ]; then
+if [ -n "${GITHUB_PATH:-}" ]; then
     mise bin-paths >> "$GITHUB_PATH"
 fi

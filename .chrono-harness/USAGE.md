@@ -1,6 +1,6 @@
 # 使用说明
 
-在仓库根目录运行 `mise trust` 和 `mise run harness-setup`。本仓的 `main` 分支使用已发布的正式组件，供创建新仓时使用。`dev` 分支使用组件开发线发布的预览版。各分支将通道写入安装配置，检出对应提交即可复现该通道。安装器按公开发布时间选择该通道的最新发行，并校验当前平台的 SHA-256。Rust 和 Verus 使用模板登记的配套版本。安装成功后取得的版本和 Linux、macOS SHA-256 存在 `.chrono-harness/state/tool-selection/versions.toml`。检出中的 `.config/mise/conf.d/selected-chrono-harness.toml` 为 mise 提供对应的下载地址。读取 GitHub 分页失败时，安装器退出并保留上次成功的选版。
+首次检出运行 `mise trust` 和 `mise run harness-setup`。本仓从 [固定配方](../.config/mise/conf.d/chrono-harness.toml) 安装工具并校验平台摘要，随后刷新规则、绑定当前仓库与默认分支、链接检查工具。CI 的 [bootstrap.sh](ci/bootstrap.sh) 按同一配方准备登记检查需要的工具。在 chrono-worktree 创建的集成检出中提交候选后运行 `.chrono-harness/bin/chrono-harness check`。验证范围见 [业务证明与服务合约](../docs/business-verification.md)。
 
 ### 保存各工具的版本选择
 
@@ -14,7 +14,11 @@ uvx --from copier==9.19.1 copier update --defaults --vcs-ref :current: \
 mise run harness-setup
 ```
 
-把 Copier 更新的答案和生成文件一并提交，其他检出和 CI 就会使用相同的选择。`tool_versions` 的键是工具命令名，每个值都可以是 `stable`、`preview` 或精确的发行标签。`tool_install_channels` 还支持 `pinned`，用来读取仓库的固定配方。[固定配方](../.config/mise/conf.d/chrono-harness.toml)
+本仓默认安装策略为 `pinned`。模板答案 `tool_versions` 可以为每个工具选择 stable、preview 或精确标签。临时运行 `CHRONO_TOOL_CHANNEL=preview mise run harness-setup` 会为已选组织工具安装各自最新测试版。再次运行普通安装即可恢复本仓选择。
+
+
+安装器查询 GitHub 发行时沿用显式 CI 凭据或本机 `gh` 的 github.com 登录。可运行 `gh auth status --hostname github.com` 核对。没有凭据时，公开查询共用 GitHub 的匿名配额。请勿把令牌写入模板答案或版本文件。
+
 
 要临时让全部已选组织工具跟随最新测试版，在仓库根目录运行 `CHRONO_TOOL_CHANNEL=preview mise run harness-setup`。下次运行普通的 `mise run harness-setup` 会再次采用保存的逐工具选择和仓库默认值。`CHRONO_TOOL_CHANNEL` 也接受 `stable` 或完整标签；每个已选工具都须提供对应发行。用 `mise current` 查看实际安装的版本。
 
@@ -28,32 +32,40 @@ mise run harness-setup
 
 chrono-pr 的仓库和目标分支来自 origin。平台提供的事件或 Git 远端 HEAD 决定默认分支。PR 查询的必需检查与时限可在 `.chrono-harness/pr-policy.json` 配置。
 
-新建 GitHub Issue 即可使用随仓路线图。默认的 Issue 和里程碑工作流跟随本仓默认分支；登记 `.chrono-harness/release.json` 的 `version` 后，路线图可按该版本归集事项。
 
-本地检查使用 runner 保管原件的仓库，可在首次 setup 并提交宿主配置后，从仓库根目录运行以下命令。选装后再次运行 `mise run harness-setup`，将生成的宿主保留策略提交到仓库。
+需要查询指定 PR 时，运行 `mise exec -- chrono-pr pr-status --pr NUMBER --head-sha SHA`。有相关本地提醒时，PR 命令会在标准错误流中附上一行提示。
 
-```sh
-uvx --from copier==9.19.1 copier update --defaults --vcs-ref :current: --answers-file .chrono-harness/template-answers.yml -d local_check_retention=true
-```
 
-若最后一次成功的本地完整检查报告也应到期，在同一条命令加上 `-d 'expire_local_check_slots=[".chrono-harness/state/collection/check.json"]'`，将示例路径换成本仓登记的实际报告路径。默认列表为空。需要长期使用的结果应在窗口内转入持久存储。
 
-## 依赖更新
 
-从绿色按钮新建的仓库每天检查 GitHub Actions，并将更新目标设为仓库当前的默认分支。在 GitHub 仓库设置中开启 **Allow auto-merge**，并为该分支指定实际 PR 状态检查为必需，Dependabot PR 便会在检查通过后自动合并。
-
-CI 使用提交 SHA 固定的安装 Action 准备宿主并读取 PR 提醒。Dependabot 为 `chrono-host-bootstrap` 和 `chrono-pr` 分别提交升级 PR。每条 PR 在 Linux x86_64 和 macOS arm64 验证该次提交配方指定的二进制。其他选装工具在 setup 作业中继续验证所声明的安装通道。
-
-在新仓运行首次 `mise run harness-setup`，提交生成的仓库和分支设置，再调整依赖更新。Copier 的 `dependabot_updates` 接受原生 v2 更新列表。每项使用 `package-ecosystem`、`directory` 或 `directories` 和 `schedule`；例如将现有 `schedule.interval` 从 `daily` 改为 `weekly`。将你要采用的完整列表写入一个 YAML 数据文件，顶层字段为 `dependabot_updates`，然后运行：
+要切换项目语言，在干净的工作区运行以下命令选择英文或简体中文。将生成文件和答案一起提交。
 
 ```sh
-uvx --from copier==9.19.1 copier update --defaults --vcs-ref :current: --answers-file .chrono-harness/template-answers.yml --data-file updates.yml
+uvx --from copier==9.19.1 copier update --vcs-ref :current: --answers-file .chrono-harness/template-answers.yml --skip-answered --ask language
 ```
 
-要保留依赖更新 PR 并手动合并，在数据文件中设置 `dependabot_auto_merge: false`。要停用定期版本更新，设置 `dependabot_updates: []`。检查并提交生成的 `.github/dependabot.yml`、`.github/workflows/dependabot-auto-merge.yml` 和模板答案的变更。GitHub 的安全更新可在仓库设置中单独管理。
+
+## Verus 能启动，Z3 却无法运行
+
+模板支持固定 Verus 发行包随附的 Z3 求解器。即使系统无法加载 Z3，`verus --version` 也可能成功。Linux x86_64 上，Verus `0.2026.12.06.d8ac11a` 随附的 Z3 需要 glibc 提供 `GLIBC_2.38`，libstdc++ 提供 `GLIBCXX_3.4.32`。本机和 CI 运行环境都要满足这些要求。
+
+查看本项目失败的 Verus 操作的原始 `stderr`。如果加载器报告 Z3 缺少运行库，请换用提供这些库的兼容系统镜像。模板不支持自定义求解器路径。保留环境隔离和固定的发行包。
+
+用相同源码重跑同一检查，确认该项证明实际执行、通过且验证了预期项目。跳过操作或验证数为零都不能证明已经恢复。
 
 本仓在 [FILEMAP.json](FILEMAP.json) 中登记逐文件依赖和检查。业务输入、使用方和成本见[实现说明](../docs/storage-contracts.md)。
 
 ### Rust 合约检查
 
 PR 的 `contract` 和合入 main 后的同名检查会报告四服务合约的结果。修改已登记的 Rust 合约输入或运行步骤时，可在 `Run four service contracts` 中查看 MongoDB、Redis、Kafka 和 Elasticsearch 的执行结果。仅修改与合约无关的已登记文件时，选择作业会列出本次比较的提交和跳过原因。登记缺失会使检查失败。
+
+<a id="rust-contracts"></a>
+
+## Rust 生产函数契约
+
+在应用实际调用的函数上用 `ensures` 写明业务要求及边界输入的结果。外部边界函数声明前紧邻一行 `// verus-boundary <sha256> <理由>`。摘要取自源码检查诊断，理由写明行为测试覆盖的外部操作。
+
+在 FILEMAP 中为生产源码登记证明根与操作，在所属测试计划中调度同时带 `--no-cheating` 和 `--no-external-by-default` 的 Verus 操作。登记判官核对函数与计划，Verus 验证后置条件。
+
+接入 Rust 单元时，在所属测试计划加入操作，工具为 `chrono-judge-registration`，参数为 `["rust-contracts", ".chrono-harness/config.json", "UNIT"]`。将 `UNIT` 换成生产项目或脚本 ID，并以 test-execution 边把生产源码连到该计划。首次采用和变更项目或源码登记时，调度参数为 `["rust-contracts", ".chrono-harness/config.json"]` 的全仓操作。使用自定义检查的宿主在自己的登记中完成接入。本地和 CI 使用本仓正式检查入口。
+本仓的唯一 Rust 生产单元是 `kameo`。其测试计划始终执行全仓契约检查，随后验证部署和业务证明根。

@@ -1,14 +1,11 @@
 //! Per-season audience leases. Redis supplies the clock for every application node.
-use super::valid_name;
+use super::{board_policy::presence_key as key, valid_name};
 use chrono_kameo_es::StoreResult;
 use redis::aio::MultiplexedConnection;
 
-use super::lease_policy::presence_script;
+use super::lease_policy::PRESENCE_SCRIPT;
 
-fn key(season: &str) -> String {
-    format!("chrono-kameo-es:presence:{season}")
-}
-
+// verus-boundary 720cd7aef206907c9199d6e6fe58b6608103631496c474aa5127cd9918098cf8 Supply Redis EVAL with the season key, verified script steps and optional heartbeat.
 pub(super) async fn execute(
     conn: &mut MultiplexedConnection,
     season: &str,
@@ -18,7 +15,7 @@ pub(super) async fn execute(
         return Err("invalid season".into());
     }
     let mut command = redis::cmd("EVAL");
-    command.arg(presence_script()).arg(1).arg(key(season));
+    command.arg(PRESENCE_SCRIPT).arg(1).arg(key(season));
     if let Some((session, ttl_ms)) = heartbeat {
         if !valid_name(session) {
             return Err("invalid session".into());

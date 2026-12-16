@@ -40,12 +40,12 @@ verus! {
         decreases p.len(),
     {
         if p.len() > 0 {
-            assert((p + a).drop_first() =~= p.drop_first() + a);
-            assert((p + b).drop_first() =~= p.drop_first() + b);
+            assert((p + a).drop_first() == p.drop_first() + a);
+            assert((p + b).drop_first() == p.drop_first() + b);
             common_prefix(p.drop_first(), a, b);
         } else {
-            assert(p + a =~= a);
-            assert(p + b =~= b);
+            assert(p + a == a);
+            assert(p + b == b);
         }
     }
 
@@ -69,20 +69,20 @@ verus! {
             assert forall|i: int| 0 <= i < a.len() implies #[trigger] a[i] != 47u8 by {
                 assert(a[i] == actual[i + 1]);
             }
-            assert(key.drop_first() =~= a.push(47u8) + result);
-            assert(wanted.push(47u8).drop_first() =~= w.push(47u8));
-            assert(wanted.push(48u8).drop_first() =~= w.push(48u8));
+            assert(key.drop_first() == a.push(47u8) + result);
+            assert(wanted.push(47u8).drop_first() == w.push(47u8));
+            assert(wanted.push(48u8).drop_first() == w.push(48u8));
             season_range(w, a, result);
             if w == a {
-                assert(wanted =~= seq![wanted[0]] + w);
-                assert(actual =~= seq![actual[0]] + a);
+                assert(wanted == seq![wanted[0]] + w);
+                assert(actual == seq![actual[0]] + a);
             }
         } else if wanted.len() == 0 {
             assert(wanted.push(47u8)[0] == 47u8 && wanted.push(48u8)[0] == 48u8);
             if actual.len() == 0 {
-                assert(wanted =~= actual);
+                assert(wanted == actual);
                 assert(key[0] == 47u8);
-                assert(key.drop_first() =~= result);
+                assert(key.drop_first() == result);
                 assert(wanted.push(47u8).drop_first().len() == 0);
             } else if actual[0] == 48u8 {
                 // The candidate begins with the exclusive upper bound.
@@ -111,9 +111,9 @@ verus! {
         valid_component(actual);
         let ns = "leaderboard/".spec_bytes();
         let tail = actual.push(47u8) + result;
-        assert(identity(actual, result) =~= ns + tail);
-        assert(prefix(wanted).push(47u8) =~= ns + wanted.push(47u8));
-        assert(prefix(wanted).push(48u8) =~= ns + wanted.push(48u8));
+        assert(identity(actual, result) == ns + tail);
+        assert(prefix(wanted).push(47u8) == ns + wanted.push(47u8));
+        assert(prefix(wanted).push(48u8) == ns + wanted.push(48u8));
         common_prefix(ns, tail, wanted.push(47u8));
         common_prefix(ns, tail, wanted.push(48u8));
         season_range(wanted, actual, result);
@@ -130,8 +130,8 @@ verus! {
             assert(s == t);
             let key = identity(s, r);
             let n = prefix(s).len() as int + 1;
-            assert(key.subrange(n, key.len() as int) =~= r);
-            assert(key.subrange(n, key.len() as int) =~= q);
+            assert(key.subrange(n, key.len() as int) == r);
+            assert(key.subrange(n, key.len() as int) == q);
         }
     }
 }

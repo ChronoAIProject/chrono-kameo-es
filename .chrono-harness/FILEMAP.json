@@ -18,7 +18,12 @@
       "owner": "host",
       "surface": "judge-policy",
       "cost": "unmeasured",
-      "edges": [],
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:kameo-tests"
+        }
+      ],
       "verification": {
         "role": "data",
         "roots": []
@@ -40,14 +45,33 @@
       "owner": "host",
       "surface": "product",
       "cost": "unmeasured",
-      "edges": []
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:kameo-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": ".chrono-harness/ci/host_adapters.rs",
+            "operation": "verify.host"
+          }
+        ]
+      }
     },
     {
       "path": ".chrono-harness/ci/check.json",
       "owner": "host",
       "surface": "judge-policy",
       "cost": "unmeasured",
-      "edges": [],
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:kameo-tests"
+        }
+      ],
       "verification": {
         "role": "data",
         "roots": []
@@ -67,7 +91,16 @@
           "kind": "test-execution",
           "to": "test:kameo-tests"
         }
-      ]
+      ],
+      "verification": {
+        "role": "native-program",
+        "roots": [
+          {
+            "path": ".chrono-harness/ci/test_contract_selection.py",
+            "operation": "test.contract-selection"
+          }
+        ]
+      }
     },
     {
       "path": ".chrono-harness/ci/github.json",
@@ -81,6 +114,48 @@
       }
     },
     {
+      "path": ".chrono-harness/ci/host_adapters.rs",
+      "owner": "kameo",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:kameo-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": ".chrono-harness/ci/host_adapters.rs",
+            "operation": "verify.host"
+          }
+        ]
+      }
+    },
+    {
+      "path": ".chrono-harness/ci/host_policy.rs",
+      "owner": "kameo",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:kameo-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": ".chrono-harness/ci/host_adapters.rs",
+            "operation": "verify.host"
+          }
+        ]
+      }
+    },
+    {
       "path": ".chrono-harness/ci/test_contract_selection.py",
       "owner": "contract-selection-tests",
       "surface": "test",
@@ -90,14 +165,28 @@
           "kind": "test-execution",
           "to": "test:contract-selection-tests"
         }
-      ]
+      ],
+      "verification": {
+        "role": "native-test",
+        "roots": [
+          {
+            "path": ".chrono-harness/ci/contract-selection.py",
+            "operation": "test.contract-selection"
+          }
+        ]
+      }
     },
     {
       "path": ".chrono-harness/config.json",
       "owner": "host",
       "surface": "judge-policy",
       "cost": "unmeasured",
-      "edges": [],
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:kameo-tests"
+        }
+      ],
       "verification": {
         "role": "data",
         "roots": []
@@ -108,7 +197,58 @@
       "owner": "host",
       "surface": "product",
       "cost": "unmeasured",
-      "edges": []
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:kameo-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": ".chrono-harness/ci/host_adapters.rs",
+            "operation": "verify.host"
+          }
+        ]
+      }
+    },
+    {
+      "path": ".chrono-harness/installer/fetch.sh",
+      "owner": "host",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:kameo-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": ".chrono-harness/ci/host_adapters.rs",
+            "operation": "verify.host"
+          }
+        ]
+      }
+    },
+    {
+      "path": ".chrono-harness/installer/request.json",
+      "owner": "host",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:kameo-tests"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
     },
     {
       "path": ".chrono-harness/judges.json",
@@ -148,14 +288,28 @@
       "owner": "host",
       "surface": "membership",
       "cost": "unmeasured",
-      "edges": []
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:kameo-tests"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
     },
     {
       "path": ".chrono-harness/projects.json",
       "owner": "host",
       "surface": "judge-policy",
       "cost": "unmeasured",
-      "edges": [],
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:kameo-tests"
+        }
+      ],
       "verification": {
         "role": "data",
         "roots": []
@@ -166,21 +320,48 @@
       "owner": "host",
       "surface": "instruction-policy",
       "cost": "unmeasured",
-      "edges": []
+      "edges": [],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
     },
     {
       "path": ".chrono-harness/setup.sh",
       "owner": "host",
       "surface": "product",
       "cost": "unmeasured",
-      "edges": []
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:kameo-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": ".chrono-harness/ci/host_adapters.rs",
+            "operation": "verify.host"
+          }
+        ]
+      }
     },
     {
       "path": ".chrono-harness/template-answers.yml",
       "owner": "host",
       "surface": "membership",
       "cost": "unmeasured",
-      "edges": []
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:kameo-tests"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
     },
     {
       "path": ".chrono-harness/verification/README.md",
@@ -220,28 +401,74 @@
       "owner": "host",
       "surface": "membership",
       "cost": "unmeasured",
-      "edges": []
+      "edges": [],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
     },
     {
       "path": ".config/mise/conf.d/chrono-harness.toml",
       "owner": "host",
       "surface": "membership",
       "cost": "unmeasured",
-      "edges": []
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:kameo-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": ".chrono-harness/ci/host_adapters.rs",
+            "operation": "verify.host"
+          }
+        ]
+      }
     },
     {
       "path": ".config/mise/conf.d/selected-chrono-harness.toml",
       "owner": "host",
       "surface": "membership",
       "cost": "unmeasured",
-      "edges": []
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:kameo-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": ".chrono-harness/ci/host_adapters.rs",
+            "operation": "verify.host"
+          }
+        ]
+      }
     },
     {
       "path": ".config/mise/conf.d/template-bootstrap.toml",
       "owner": "host",
       "surface": "product",
       "cost": "unmeasured",
-      "edges": []
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:kameo-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": ".chrono-harness/ci/host_adapters.rs",
+            "operation": "verify.host"
+          }
+        ]
+      }
     },
     {
       "path": ".github/ISSUE_TEMPLATE/bug.yml",
@@ -303,27 +530,6 @@
       "owner": "host",
       "surface": "membership",
       "cost": "unmeasured",
-      "edges": []
-    },
-    {
-      "path": ".github/roadmap.cjs",
-      "owner": "host",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": []
-    },
-    {
-      "path": ".github/workflows/dependabot-auto-merge.yml",
-      "owner": "host",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": []
-    },
-    {
-      "path": ".github/workflows/file-checks.yml",
-      "owner": "host",
-      "surface": "membership",
-      "cost": "unmeasured",
       "edges": [],
       "verification": {
         "role": "data",
@@ -331,11 +537,88 @@
       }
     },
     {
+      "path": ".github/roadmap.cjs",
+      "owner": "host",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:kameo-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": ".chrono-harness/ci/host_adapters.rs",
+            "operation": "verify.host"
+          }
+        ]
+      }
+    },
+    {
+      "path": ".github/workflows/dependabot-auto-merge.yml",
+      "owner": "host",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:kameo-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": ".chrono-harness/ci/host_adapters.rs",
+            "operation": "verify.host"
+          }
+        ]
+      }
+    },
+    {
+      "path": ".github/workflows/file-checks.yml",
+      "owner": "host",
+      "surface": "membership",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:kameo-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": ".chrono-harness/ci/host_adapters.rs",
+            "operation": "verify.host"
+          }
+        ]
+      }
+    },
+    {
       "path": ".github/workflows/issue-roadmap.yml",
       "owner": "host",
       "surface": "product",
       "cost": "unmeasured",
-      "edges": []
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:kameo-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": ".chrono-harness/ci/host_adapters.rs",
+            "operation": "verify.host"
+          }
+        ]
+      }
     },
     {
       "path": ".github/workflows/library.yml",
@@ -351,14 +634,27 @@
           "kind": "test-execution",
           "to": "test:kameo-tests"
         }
-      ]
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": ".chrono-harness/ci/host_adapters.rs",
+            "operation": "verify.host"
+          }
+        ]
+      }
     },
     {
       "path": ".gitignore",
       "owner": "host",
       "surface": "product",
       "cost": "unmeasured",
-      "edges": []
+      "edges": [],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
     },
     {
       "path": "AGENTS.md",
@@ -366,14 +662,22 @@
       "surface": "instruction-policy",
       "cost": "unmeasured",
       "edges": [],
-      "symlink": "CLAUDE.md"
+      "symlink": "CLAUDE.md",
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
     },
     {
       "path": "CLAUDE.md",
       "owner": "host",
       "surface": "instruction-policy",
       "cost": "unmeasured",
-      "edges": []
+      "edges": [],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
     },
     {
       "path": "Cargo.lock",
@@ -385,7 +689,11 @@
           "kind": "test-execution",
           "to": "test:kameo-tests"
         }
-      ]
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
     },
     {
       "path": "Cargo.toml",
@@ -397,7 +705,11 @@
           "kind": "test-execution",
           "to": "test:kameo-tests"
         }
-      ]
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
     },
     {
       "path": "README.md",
@@ -436,35 +748,55 @@
       "owner": "host",
       "surface": "documentation",
       "cost": "unmeasured",
-      "edges": []
+      "edges": [],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
     },
     {
       "path": "docs/cluster-benchmarks.md",
       "owner": "host",
       "surface": "documentation",
       "cost": "unmeasured",
-      "edges": []
+      "edges": [],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
     },
     {
       "path": "docs/order-acceptance.md",
       "owner": "host",
       "surface": "documentation",
       "cost": "unmeasured",
-      "edges": []
+      "edges": [],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
     },
     {
       "path": "docs/realtime-audience.md",
       "owner": "host",
       "surface": "documentation",
       "cost": "unmeasured",
-      "edges": []
+      "edges": [],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
     },
     {
       "path": "docs/storage-contracts.md",
       "owner": "host",
       "surface": "documentation",
       "cost": "unmeasured",
-      "edges": []
+      "edges": [],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
     },
     {
       "path": "examples/order.rs",
@@ -476,7 +808,11 @@
           "kind": "test-execution",
           "to": "test:kameo-tests"
         }
-      ]
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
     },
     {
       "path": "examples/order/acceptance.rs",
@@ -488,7 +824,11 @@
           "kind": "test-execution",
           "to": "test:kameo-tests"
         }
-      ]
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
     },
     {
       "path": "examples/order/cqrs.rs",
@@ -500,7 +840,11 @@
           "kind": "test-execution",
           "to": "test:kameo-tests"
         }
-      ]
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
     },
     {
       "path": "examples/order/cqrs_tests.rs",
@@ -512,7 +856,11 @@
           "kind": "test-execution",
           "to": "test:kameo-tests"
         }
-      ]
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
     },
     {
       "path": "examples/order/instances.rs",
@@ -524,7 +872,11 @@
           "kind": "test-execution",
           "to": "test:kameo-tests"
         }
-      ]
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
     },
     {
       "path": "examples/order_cluster.rs",
@@ -536,7 +888,11 @@
           "kind": "test-execution",
           "to": "test:kameo-tests"
         }
-      ]
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
     },
     {
       "path": "examples/order_cluster/bench_worker.rs",
@@ -548,7 +904,11 @@
           "kind": "test-execution",
           "to": "test:kameo-tests"
         }
-      ]
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
     },
     {
       "path": "examples/order_cluster/benchmark.rs",
@@ -560,7 +920,11 @@
           "kind": "test-execution",
           "to": "test:kameo-tests"
         }
-      ]
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
     },
     {
       "path": "examples/order_cluster/board_policy.rs",
@@ -593,7 +957,11 @@
           "kind": "test-execution",
           "to": "test:kameo-tests"
         }
-      ]
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
     },
     {
       "path": "examples/order_cluster/cards.rs",
@@ -605,7 +973,11 @@
           "kind": "test-execution",
           "to": "test:kameo-tests"
         }
-      ]
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
     },
     {
       "path": "examples/order_cluster/demo.rs",
@@ -617,7 +989,11 @@
           "kind": "test-execution",
           "to": "test:kameo-tests"
         }
-      ]
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
     },
     {
       "path": "examples/order_cluster/leaderboard.rs",
@@ -629,7 +1005,11 @@
           "kind": "test-execution",
           "to": "test:kameo-tests"
         }
-      ]
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
     },
     {
       "path": "examples/order_cluster/lease_policy.rs",
@@ -662,7 +1042,11 @@
           "kind": "test-execution",
           "to": "test:kameo-tests"
         }
-      ]
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
     },
     {
       "path": "examples/order_cluster/live_policy.rs",
@@ -695,7 +1079,11 @@
           "kind": "test-execution",
           "to": "test:kameo-tests"
         }
-      ]
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
     },
     {
       "path": "examples/order_cluster/presence.rs",
@@ -707,7 +1095,11 @@
           "kind": "test-execution",
           "to": "test:kameo-tests"
         }
-      ]
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
     },
     {
       "path": "examples/order_cluster/ranking_policy.rs",
@@ -740,7 +1132,11 @@
           "kind": "test-execution",
           "to": "test:kameo-tests"
         }
-      ]
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
     },
     {
       "path": "examples/order_cluster/regressions.rs",
@@ -752,7 +1148,11 @@
           "kind": "test-execution",
           "to": "test:kameo-tests"
         }
-      ]
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
     },
     {
       "path": "examples/order_cluster/regressions/mongo_link.rs",
@@ -764,7 +1164,11 @@
           "kind": "test-execution",
           "to": "test:kameo-tests"
         }
-      ]
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
     },
     {
       "path": "examples/order_cluster/tournament.rs",
@@ -776,7 +1180,11 @@
           "kind": "test-execution",
           "to": "test:kameo-tests"
         }
-      ]
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
     },
     {
       "path": "examples/order_cluster/venue.rs",
@@ -788,7 +1196,11 @@
           "kind": "test-execution",
           "to": "test:kameo-tests"
         }
-      ]
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
     },
     {
       "path": "examples/order_cluster/watchlist.rs",
@@ -800,7 +1212,11 @@
           "kind": "test-execution",
           "to": "test:kameo-tests"
         }
-      ]
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
     },
     {
       "path": "examples/order_cluster/watchlist_policy.rs",
@@ -875,7 +1291,11 @@
           "kind": "test-execution",
           "to": "test:kameo-tests"
         }
-      ]
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
     },
     {
       "path": "spec/catalog.json",
@@ -924,7 +1344,11 @@
           "kind": "test-execution",
           "to": "test:kameo-tests"
         }
-      ]
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
     },
     {
       "path": "src/journal.rs",
@@ -936,7 +1360,11 @@
           "kind": "test-execution",
           "to": "test:kameo-tests"
         }
-      ]
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
     },
     {
       "path": "src/lib.rs",
@@ -948,7 +1376,11 @@
           "kind": "test-execution",
           "to": "test:kameo-tests"
         }
-      ]
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
     },
     {
       "path": "src/messaging.rs",
@@ -960,7 +1392,11 @@
           "kind": "test-execution",
           "to": "test:kameo-tests"
         }
-      ]
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
     },
     {
       "path": "src/modes_tests.rs",
@@ -972,7 +1408,11 @@
           "kind": "test-execution",
           "to": "test:kameo-tests"
         }
-      ]
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
     },
     {
       "path": "src/mongo.rs",
@@ -984,7 +1424,11 @@
           "kind": "test-execution",
           "to": "test:kameo-tests"
         }
-      ]
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
     },
     {
       "path": "src/projection.rs",
@@ -996,7 +1440,11 @@
           "kind": "test-execution",
           "to": "test:kameo-tests"
         }
-      ]
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
     },
     {
       "path": "src/providers.rs",
@@ -1008,7 +1456,11 @@
           "kind": "test-execution",
           "to": "test:kameo-tests"
         }
-      ]
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
     },
     {
       "path": "src/queue/kafka.rs",
@@ -1020,7 +1472,11 @@
           "kind": "test-execution",
           "to": "test:kameo-tests"
         }
-      ]
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
     },
     {
       "path": "src/queue/mod.rs",
@@ -1032,7 +1488,11 @@
           "kind": "test-execution",
           "to": "test:kameo-tests"
         }
-      ]
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
     },
     {
       "path": "src/queue/redis.rs",
@@ -1044,7 +1504,11 @@
           "kind": "test-execution",
           "to": "test:kameo-tests"
         }
-      ]
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
     },
     {
       "path": "src/queue/tests.rs",
@@ -1056,7 +1520,11 @@
           "kind": "test-execution",
           "to": "test:kameo-tests"
         }
-      ]
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
     },
     {
       "path": "src/recovery_policy.rs",
@@ -1089,7 +1557,11 @@
           "kind": "test-execution",
           "to": "test:kameo-tests"
         }
-      ]
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
     },
     {
       "path": "src/storage_policy.rs",
@@ -1122,7 +1594,11 @@
           "kind": "test-execution",
           "to": "test:kameo-tests"
         }
-      ]
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
     },
     {
       "path": "src/write_behind.rs",
@@ -1134,7 +1610,11 @@
           "kind": "test-execution",
           "to": "test:kameo-tests"
         }
-      ]
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
     }
   ],
   "project_edges": [],
@@ -1148,7 +1628,9 @@
     },
     "test:kameo-tests": {
       "operations": [
+        "check.rust-contracts",
         "prepare.business-proof",
+        "verify.host",
         "verify.business",
         "test.kameo"
       ],
@@ -1174,5 +1656,6 @@
       "test": "kameo-tests",
       "cost": "unmeasured"
     }
-  ]
+  ],
+  "require_new_file_classification": true
 }

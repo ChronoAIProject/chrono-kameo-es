@@ -1,14 +1,14 @@
 //! A closed-loop three-peer benchmark over the same score and top operations as the demo.
 use super::{
     demo,
-    live_policy::{self, MAX_CLIENTS, MAX_OPERATIONS, PEERS},
+    live_policy::{self, expected_ranking, percentile, shard, MAX_CLIENTS, MAX_OPERATIONS, PEERS},
     valid_name,
 };
 use chrono_kameo_es::StoreResult;
 use demo::{Node, Ready};
 use mongodb::bson::oid::ObjectId;
 use serde::Serialize;
-use std::{env, ops::Range, time::Instant};
+use std::{env, time::Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub(super) struct Load {
@@ -18,6 +18,7 @@ pub(super) struct Load {
 }
 
 impl Load {
+    // verus-boundary 141cbd7ed9de8caa7903360bc09d5a73e0ece3d71470e5bd479bc048fc9e6682 Parse CLI integers and apply valid_load and valid_clients before dispatch.
     pub(super) fn parse(args: &[String]) -> StoreResult<Self> {
         let (results, requests, clients_per_node) = match args {
             [] => (300, 300, 4),
@@ -63,6 +64,7 @@ pub(super) struct Report<'a> {
     final_ranking: Vec<(String, i64)>,
 }
 
+// verus-boundary b20b8da82f8e2eafcedb9103cc5d8d5dc4efe68dc38f5741a8249f67eafb5b0a Resolve the environment and BSON season ID, launch workers and write the JSON report.
 pub(super) fn run(uri: &str, args: &[String]) -> StoreResult<()> {
     let load = Load::parse(args)?;
     let season = match env::var("BENCH_SEASON") {
@@ -82,6 +84,7 @@ pub(super) fn run(uri: &str, args: &[String]) -> StoreResult<()> {
     Ok(())
 }
 
+// verus-boundary e4f43dcc500c0b19427eac88b4c1d8bcfb6ceb9c1869a13c9c0923202ccb5ed9 Drive process warmup and timed workloads using warmup_size.
 pub(super) fn measure(
     mut nodes: Vec<(Node, Ready)>,
     season: &str,
@@ -93,9 +96,8 @@ pub(super) fn measure(
     for name in [&warmup, season] {
         nodes[0].0.expect(&format!("top {name} 1"), "top=[]")?;
     }
-    let warmup_per_phase = (PEERS * load.clients_per_node)
-        .min(load.results)
-        .min(load.requests);
+    let warmup_per_phase =
+        live_policy::warmup_size(load.results, load.requests, load.clients_per_node);
     let warmup_load = Load {
         results: warmup_per_phase,
         requests: warmup_per_phase,
@@ -116,13 +118,14 @@ pub(super) fn measure(
 
 type Ranking = Vec<(String, i64)>;
 
+// verus-boundary 5e669fbd7efb08ae31ccdd30a9129ee76aa556157251f1251d3421002aa153ce Exchange phase commands and compare node replies with the verified expected_ranking.
 fn workloads(
     nodes: &mut [(Node, Ready)],
     season: &str,
     load: Load,
 ) -> StoreResult<(Vec<Phase>, Ranking)> {
     let ranking = expected_ranking(load.results);
-    let top = serde_json::to_string(&ranking[..ranking.len().min(10)])?;
+    let top = serde_json::to_string(&ranking[..live_policy::top_count(ranking.len())])?;
     let mut phases = Vec::new();
     for (phase, count, expected) in [
         ("ingest", load.results, "[]"),
@@ -145,10 +148,7 @@ fn workloads(
     Ok((phases, ranking))
 }
 
-fn shard(total: usize, index: usize) -> Range<usize> {
-    live_policy::shard_boundary(total, index)..live_policy::shard_boundary(total, index + 1)
-}
-
+// verus-boundary 0a386285f62133e543dc0fc9639a8461137af24baa3dbec5e3605fa45cf58d62 Time the process pipes and decode JSON samples using shard and percentile.
 fn run_phase(
     nodes: &mut [(Node, Ready)],
     season: &str,
@@ -203,22 +203,6 @@ fn run_phase(
         p95_ns: percentile(&latencies, 95),
         p99_ns: percentile(&latencies, 99),
     })
-}
-
-pub(super) fn percentile(sorted: &[u64], percent: usize) -> u64 {
-    sorted[live_policy::percentile_index(sorted.len(), percent)]
-}
-
-fn expected_ranking(results: usize) -> Ranking {
-    let totals = live_policy::expected_points(results);
-    let mut ranking: Vec<_> = totals
-        .iter()
-        .enumerate()
-        .filter(|(_, score)| **score > 0)
-        .map(|(player, score)| (format!("p{player:02}"), *score))
-        .collect();
-    ranking.sort_unstable_by(|(p1, s1), (p2, s2)| s2.cmp(s1).then_with(|| p1.cmp(p2)));
-    ranking
 }
 
 #[cfg(test)]

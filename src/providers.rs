@@ -1,6 +1,8 @@
 use super::*;
+use crate::recovery_policy::{event_provider, EventProvider};
 use std::num::NonZeroU32;
 
+// verus-boundary 34adec14207334decb5b7973cf26ea7b25c4e98a36bdcccaac9dce607f644977 Parses the environment value as NonZeroU32 and reports capacity_allows_recovery failures.
 fn redis_event_max_entries(value: &str) -> StoreResult<NonZeroU32> {
     // Standalone checkpoints retain the latest event to verify a pending FIFO
     // receipt. The stream needs room for a successor after recovery.
@@ -13,17 +15,16 @@ fn redis_event_max_entries(value: &str) -> StoreResult<NonZeroU32> {
         .ok_or_else(|| "REDIS_EVENT_MAX_ENTRIES must be an integer from 2 to 4294967295".into())
 }
 
+// verus-boundary 546a7c0b653be7eaece2798b0d76d23584fb7eee7a22aa688bd3a09755848526 Reads configuration and builds dynamic store clients using event_provider.
 pub fn providers(
     db: &mongodb::Database,
     stream: &str,
     env: &std::collections::HashMap<String, String>,
 ) -> StoreResult<Stores> {
-    let event_kind = env
-        .get("EVENT_STORE_PROVIDER")
-        .map_or("mongo", String::as_str);
-    let events: Arc<dyn EventStore> = match event_kind {
-        "mongo" => Arc::new(mongo::MongoEventStore::new(db, stream)),
-        "redis" => {
+    let event_kind = env.get("EVENT_STORE_PROVIDER").map(String::as_str);
+    let events: Arc<dyn EventStore> = match event_provider(event_kind) {
+        Some(EventProvider::Mongo) => Arc::new(mongo::MongoEventStore::new(db, stream)),
+        Some(EventProvider::Redis) => {
             let url = env
                 .get("REDIS_URL")
                 .map_or("redis://127.0.0.1:26379/", String::as_str);
@@ -40,12 +41,17 @@ pub fn providers(
                 max_entries,
             )?)
         }
-        _ => return Err("EVENT_STORE_PROVIDER must be mongo or redis".into()),
+        None => return Err("EVENT_STORE_PROVIDER must be mongo or redis".into()),
     };
-    let states: Arc<dyn StateStore> = match env.get("STATE_STORE_PROVIDER").map(String::as_str) {
-        None | Some("mongo") => Arc::new(mongo::MongoStateStore::new(db, stream, event_kind)),
-        _ => return Err("STATE_STORE_PROVIDER must be mongo".into()),
-    };
+    let states: Arc<dyn StateStore> =
+        match event_provider(env.get("STATE_STORE_PROVIDER").map(String::as_str)) {
+            Some(EventProvider::Mongo) => Arc::new(mongo::MongoStateStore::new(
+                db,
+                stream,
+                event_kind.unwrap_or("mongo"),
+            )),
+            _ => return Err("STATE_STORE_PROVIDER must be mongo".into()),
+        };
     Ok(Stores { events, states })
 }
 

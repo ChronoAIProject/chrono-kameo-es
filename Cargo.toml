@@ -29,6 +29,12 @@ kameo = { version = "0.22", default-features = false, features = ["macros", "rem
 # Match libp2p in the published kameo 0.22.2 crate.
 libp2p = { version = "0.56", features = ["identify", "macros", "noise", "tcp", "tokio", "yamux"] }
 sha2 = "0.11"
+toml = "0.9"
+verus_builtin_macros = "=0.0.0-2026-12-06-0432"
+
+[[test]]
+name = "host_adapters"
+path = ".chrono-harness/ci/host_adapters.rs"
 
 [[example]]
 name = "order"

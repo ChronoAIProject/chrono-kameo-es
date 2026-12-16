@@ -1,14 +1,12 @@
 //! Account-owned cross-season watchlists. Pending results can be pinned before publication.
-use super::{board_policy::audience_id, realtime::CommandConnection, watchlist_policy};
+use super::{
+    board_policy::{audience_result, watchlist_key as key},
+    realtime::CommandConnection,
+    watchlist_policy,
+};
 use chrono_kameo_es::StoreResult;
 
-fn key(database: &str, account: &str) -> StoreResult<String> {
-    if !audience_id(account.as_bytes()) {
-        return Err("invalid watchlist account (1..=128 identifier bytes)".into());
-    }
-    Ok(format!("chrono-kameo-es:pins:v1:{database}:{account}"))
-}
-
+// verus-boundary 69754f5b09cdf1c2c0418fa655d4a9ca482a8f32a72ca1ffc5cb015c71a89d75 Execute the atomic Redis list script for a bounded account and result identifier.
 pub(super) async fn edit(
     conn: &mut CommandConnection,
     database: &str,
@@ -17,13 +15,13 @@ pub(super) async fn edit(
     result: &str,
     pin: bool,
 ) -> StoreResult<String> {
-    if !audience_id(season.as_bytes()) || !audience_id(result.as_bytes()) {
+    if !audience_result(season, result) {
         return Err("invalid watchlist season or result (1..=128 identifier bytes each)".into());
     }
     let rows = conn
         .query(
             redis::cmd("EVAL")
-                .arg(watchlist_policy::edit_script())
+                .arg(watchlist_policy::EDIT_SCRIPT)
                 .arg(1)
                 .arg(key(database, account)?)
                 .arg(format!("{season}/{result}"))
@@ -33,6 +31,7 @@ pub(super) async fn edit(
     format_pins(rows)
 }
 
+// verus-boundary 095af54f39956755340e88e690c2eb085f4466244ea2debd9d18c12f9e8fbce2 Fetch the account's ordered entries with Redis LRANGE.
 pub(super) async fn list(
     conn: &mut CommandConnection,
     database: &str,
@@ -49,6 +48,7 @@ pub(super) async fn list(
     format_pins(rows)
 }
 
+// verus-boundary 033056ffb8453da235a2e7bb531bc3a533165fc0133debffa49c95e1b42a775a Decode slash-delimited Redis list entries and serialize protocol JSON.
 fn format_pins(rows: Vec<String>) -> StoreResult<String> {
     let pairs: Vec<_> = rows
         .iter()
