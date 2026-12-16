@@ -511,6 +511,50 @@ async fn volatile_state_uses_no_store_and_starts_empty() {
 }
 
 #[tokio::test]
+async fn projection_cannot_confirm_a_revision_still_in_the_write_queue() -> StoreResult<()> {
+    #[derive(Default)]
+    struct View(Mutex<Vec<(i64, serde_json::Value)>>);
+    #[async_trait]
+    impl projection::ProjectionStore for View {
+        async fn put(&self, _: &str, revision: i64, fields: serde_json::Value) -> StoreResult<()> {
+            self.0.lock().unwrap().push((revision, fields));
+            Ok(())
+        }
+    }
+    let (gate, journal) = setup();
+    let view = View::default();
+    let mut owner =
+        Entity::<Counter>::write_behind(journal.clone(), NonZeroUsize::MIN, false).await?;
+    let rev = owner.execute(|_| Ok::<_, ()>(3)).await?;
+    gate.entered.acquire().await?.forget();
+    let select = |c: &Counter| serde_json::json!({"count": c.0});
+    assert_eq!(journal.project::<Counter>(&view, "one", select).await?, 0);
+    assert!(journal
+        .project_at_least::<Counter>(&view, "one", rev, select)
+        .await
+        .is_err());
+    gate.permit.add_permits(1);
+    owner.flush().await?;
+    for invalid in [-1, rev + 1] {
+        assert!(journal
+            .project_at_least::<Counter>(&view, "one", invalid, select)
+            .await
+            .is_err());
+    }
+    assert_eq!(
+        journal
+            .project_at_least::<Counter>(&view, "one", rev, select)
+            .await?,
+        rev
+    );
+    assert_eq!(
+        *view.0.lock().unwrap(),
+        [(rev, serde_json::json!({"count":3}))]
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn buffered_commands_ack_before_disk_and_reject_overflow_before_applying() {
     let (gate, journal) = setup();
     let mut e = Entity::<Counter>::write_behind(journal.clone(), NonZeroUsize::MIN, false)

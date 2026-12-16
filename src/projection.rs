@@ -5,6 +5,7 @@ use mongodb::{
     bson::{self, doc, Document},
     Collection,
 };
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 #[async_trait]
@@ -14,6 +15,56 @@ pub trait ProjectionStore: Send + Sync {
 }
 
 pub struct MongoProjection(pub Collection<Document>);
+
+/// A single read of a versioned projection.
+#[derive(Debug, PartialEq, Eq)]
+pub enum QueryResult<T> {
+    Missing,
+    Behind { revision: i64 },
+    Ready { revision: i64, value: T },
+}
+
+impl MongoProjection {
+    /// Read once by ID. A minimum of zero accepts any positive stored revision.
+    /// Only application fields are decoded into `T`. Invalid documents return
+    /// an error even when their revision is below the requested minimum.
+    pub async fn get<T: DeserializeOwned>(
+        &self,
+        id: &str,
+        min_revision: i64,
+    ) -> StoreResult<QueryResult<T>> {
+        if min_revision < 0 {
+            return Err("minimum projection revision cannot be negative".into());
+        }
+        let row = self.0.find_one(doc! {"_id": id}).await?;
+        decode_query(id, min_revision, row)
+    }
+}
+
+fn decode_query<T: DeserializeOwned>(
+    id: &str,
+    min_revision: i64,
+    row: Option<Document>,
+) -> StoreResult<QueryResult<T>> {
+    let Some(mut row) = row else {
+        return Ok(QueryResult::Missing);
+    };
+    if row.get_str("_id")? != id {
+        return Err("projection ID does not match the requested ID".into());
+    }
+    let revision = row.get_i64("revision")?;
+    if revision <= 0 {
+        return Err("stored projection revision must be positive".into());
+    }
+    row.remove("_id");
+    row.remove("revision");
+    let value = bson::deserialize_from_document(row)?;
+    if revision < min_revision {
+        Ok(QueryResult::Behind { revision })
+    } else {
+        Ok(QueryResult::Ready { revision, value })
+    }
+}
 
 #[async_trait]
 impl ProjectionStore for MongoProjection {
@@ -111,6 +162,54 @@ pub mod elastic {
                     Err(format!("Elasticsearch projection update returned HTTP {status}").into())
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Debug, PartialEq, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Summary {
+        shipped: bool,
+    }
+
+    #[test]
+    fn query_distinguishes_missing_behind_and_ready() -> StoreResult<()> {
+        let row = doc! {"_id": "order", "revision": 3_i64, "shipped": true};
+        assert_eq!(
+            decode_query::<Summary>("order", 0, None)?,
+            QueryResult::Missing
+        );
+        assert_eq!(
+            decode_query::<Summary>("order", 4, Some(row.clone()))?,
+            QueryResult::Behind { revision: 3 }
+        );
+        for minimum in [0, 2, 3] {
+            assert_eq!(
+                decode_query("order", minimum, Some(row.clone()))?,
+                QueryResult::Ready {
+                    revision: 3,
+                    value: Summary { shipped: true },
+                }
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_documents_are_errors_even_when_behind() {
+        for row in [
+            doc! {"_id": "other", "revision": 1_i64, "shipped": true},
+            doc! {"_id": "order", "shipped": true},
+            doc! {"_id": "order", "revision": "1", "shipped": true},
+            doc! {"_id": "order", "revision": -1_i64, "shipped": true},
+            doc! {"_id": "order", "revision": 0_i64, "shipped": true},
+            doc! {"_id": "order", "revision": 1_i64, "shipped": "yes"},
+        ] {
+            assert!(decode_query::<Summary>("order", 2, Some(row)).is_err());
         }
     }
 }

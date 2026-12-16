@@ -491,6 +491,30 @@
       ]
     },
     {
+      "path": "examples/order/cqrs.rs",
+      "owner": "kameo",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:kameo-tests"
+        }
+      ]
+    },
+    {
+      "path": "examples/order/cqrs_tests.rs",
+      "owner": "kameo-tests",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:kameo-tests"
+        }
+      ]
+    },
+    {
       "path": "examples/order/instances.rs",
       "owner": "kameo",
       "surface": "product",
@@ -916,6 +940,18 @@
     },
     {
       "path": "src/lib.rs",
+      "owner": "kameo",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:kameo-tests"
+        }
+      ]
+    },
+    {
+      "path": "src/messaging.rs",
       "owner": "kameo",
       "surface": "product",
       "cost": "unmeasured",

@@ -247,9 +247,52 @@ let order = Entity::<Order>::open_with_policy(journal, policy);
 
 遇到旧版本留下的不可回放事件时，从打开流时使用的流 ID 和 `ReplayError::revision` 定位记录。[诊断与恢复](docs/storage-contracts.md#恢复无法回放的历史事件)
 
+## 订单 CQRS
+
+在仓库根目录运行以下示例。使用独立的 MongoDB 数据库和 Redis 7.2+ 实例，开启 AOF，设置 `maxmemory-policy noeviction`。同一 Redis 实例中，每个应用环境使用不同的 MongoDB 数据库名来隔离消息键。以下顺序假定两条流为空。
+
+```sh
+export MONGODB_URI=mongodb://127.0.0.1:27017/cqrs_demo
+export REDIS_URL=redis://127.0.0.1:6379/
+cargo run --locked --example order -- submit first
+cargo run --locked --example order -- enqueue second
+cargo run --locked --example order -- consume
+cargo run --locked --example order -- project-next
+cargo run --locked --example order -- project-next
+cargo run --locked --example order -- get second 1
+```
+
+```text
+submit ID ------------------------------> Kameo Ship -> MongoDB event
+enqueue ID -> Redis ship -> consume -----^                  |
+                    ^                                       v
+                    +---- confirm command after Redis project notice
+                                                      |
+get ID [MIN_REVISION] <- MongoDB orderSummary <- project-next
+                                 ^                     |
+                                 +---- reconcile       +-> confirm notice after write
+```
+
+| 调用 | 成功时能确认什么 | 中断后如何处理 |
+| --- | --- | --- |
+| `enqueue ID` | 打印 Redis 消息 ID，命令已入队 | 回复丢失时可重投同一订单 |
+| `submit ID` 或 `consume` | 发货事件已提交，通知已写入 Redis，返回订单版本。消费命令时最后才确认消息 | 提交与通知之间没有跨库事务。重领命令或重发同一订单会核对已发货状态并补发通知。漏掉的投影也可以运行 `reconcile` 补回 |
+| `project-next` | 恢复状态至少达到通知版本，写入版本化文档后确认通知 | 写失败或事件库落后时保留待处理消息。重复通知、旧通知都可重放 |
+| `get ID [MIN_REVISION]` | 只查 MongoDB 一次，默认最低版本为 0 | `Missing` 表示暂无文档，`Behind` 携带实际版本，`Ready` 携带版本和发货状态。损坏文档和后端错误直接报错 |
+
+这组入口固定使用持久化优先的 MongoDB 订单流。原来的 `ship` 保留三种写入模式和重复发货拒绝语义。异步写回的应用应在 `flush()` 之后通知投影。本例每张订单只发一次货，订单 ID 就能判重。允许对同一实体多次执行的操作应另设业务幂等键。单流版本只用于同一订单。
+
+### 接入应用服务
+
+summer-rs 等宿主负责配置、生命周期和请求处理。复用数据库句柄和 [RedisStream](src/messaging.rs)，同步请求直接调用 Kameo，读请求调用 `MongoProjection::get::<Summary>(id, min_revision)`。读服务只需要已有集合的读权限，无需启动 actor 或连接 Redis。[订单处理函数](examples/order/cqrs.rs) 展示每次处理一条消息的接口，示例为便于演练按命令启动和退出，常驻服务可复用连接并自行安排消费。
+
+命令流和通知流各使用独立的键，各投影使用独立的组。新组从头开始，先尝试接管超出空闲期限的消息，再取新消息。示例期限为 60 秒，生产应覆盖正常处理时长。消费者得到 `None` 表示本次未领取，失败时保留待处理项，需修复无法解码的消息。传递允许重复。发布和确认等待 Redis 本机 AOF 刷盘，切换副本需另行保证已确认数据。确认只移除该组的待处理记录，流仍保留原消息。部署方须按最长停机和积压规划容量，仅在所有必要组都处理完相关前缀后裁剪。
+
+复用 [订单验收](examples/order/cqrs_tests.rs) 可验证中断恢复和三段耗时。指定 `TEST_MONGODB_URI`、`TEST_REDIS_URL` 后运行 `cargo test --locked --all-features --example order -- cqrs:: --include-ignored --nocapture --test-threads=1`。每阶段 64 次、最多 8 个并发，耗时单位为微秒。测量包含实际 I/O，提交包含 actor 启停，排除了进程启动和初始建索引。
+
 ## 构建查询投影
 
-命令成功后可将流 ID 交给独立的投影任务。任务对该流调用一次 `project`，把最新可恢复状态映射为查询文档。投影以稳定的文档 ID 和事件版本更新，同一任务可重试，较慢的任务无法覆盖较新版本。业务负责重启后重新投递或枚举流。通过队列投递投影任务时，业务消费者在 `project` 成功后确认该任务。
+命令成功后可将流 ID 和提交版本交给独立的投影任务。消费者调用 `Journal::project_at_least`，达到最低版本并写入成功才确认任务。无需最低版本的全量补投仍用 `project`，空流会返回 0 且不写文档。投影以稳定的文档 ID 和事件版本更新，同一任务可重试，较慢的任务无法覆盖较新版本。业务负责重启后重新投递或枚举流。
 
 ```rust,ignore
 let target = MongoProjection(db.collection("orderSummary"));
