@@ -9,14 +9,11 @@ mise run harness-setup
 
 安装选项在 `.chrono-harness/template-answers.yml`，当前工具版本用 `mise current` 查看。下方是本仓已接纳的基础规则全文，选择文件为 `.chrono-harness/rules.json`。工具选装和 PR 查询命令见[使用说明](.chrono-harness/USAGE.md)。
 
-
-
-本仓使用自己的源码和业务检查。接入已有项目时，在本文件的生成块外写明项目职责、源码位置和本地验证命令。
-
+在实际执行判断的 Rust 生产函数上写 Verus 后置条件，在所属测试计划登记严格证明。[Rust 生产函数契约](.chrono-harness/USAGE.md#rust-contracts)
 
 ## 基础指令
 
-规则选择在 `.chrono-harness/rules.json`。可在下方生成块外追加本仓说明。规则来源和许可见 [来源说明](docs/licenses/methodology-attribution.md) 和 [Apache-2.0](docs/licenses/trureturing-Apache-2.0.txt)。
+规则选择在 `.chrono-harness/rules.json`。可在下方生成块外追加本仓说明。规则来源和许可见 [来源说明](.chrono-harness/licenses/methodology-attribution.md) 和 [Apache-2.0](.chrono-harness/licenses/trureturing-Apache-2.0.txt)。
 
 
 <!-- chrono-instructions:begin -->
@@ -234,5 +231,4 @@ Issue 正文说清问题或期望结果，PR 正文说清改动及其影响。�
 
 ## 本仓追加指令
 
-<!-- 在本节追加仓库自己的指令。 -->
-
+本库在 `src/` 实现事件溯源，`examples/` 提供订单和三节点赛事。修改业务、证明或登记时，按 [验证说明](docs/business-verification.md) 运行 `.chrono-harness/bin/chrono-harness check`，并按 [服务验收](README.md#部署与验收) 核对外部行为。

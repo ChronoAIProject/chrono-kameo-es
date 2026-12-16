@@ -56,7 +56,7 @@ release_plan: {}
 repository: "ChronoAIProject/chrono-kameo-es"
 required_check: check
 roadmap_actions_lock: false
-rust_contracts: false
+rust_contracts: true
 strict_host_adapters:
     verus_macro_crate: verus_builtin_macros
 tool_install_channels: pinned

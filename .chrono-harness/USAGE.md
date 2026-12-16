@@ -58,3 +58,14 @@ uvx --from copier==9.19.1 copier update --vcs-ref :current: --answers-file .chro
 ### Rust 合约检查
 
 PR 的 `contract` 和合入 main 后的同名检查会报告四服务合约的结果。修改已登记的 Rust 合约输入或运行步骤时，可在 `Run four service contracts` 中查看 MongoDB、Redis、Kafka 和 Elasticsearch 的执行结果。仅修改与合约无关的已登记文件时，选择作业会列出本次比较的提交和跳过原因。登记缺失会使检查失败。
+
+<a id="rust-contracts"></a>
+
+## Rust 生产函数契约
+
+在应用实际调用的函数上用 `ensures` 写明业务要求及边界输入的结果。外部边界函数声明前紧邻一行 `// verus-boundary <sha256> <理由>`。摘要取自源码检查诊断，理由写明行为测试覆盖的外部操作。
+
+在 FILEMAP 中为生产源码登记证明根与操作，在所属测试计划中调度同时带 `--no-cheating` 和 `--no-external-by-default` 的 Verus 操作。登记判官核对函数与计划，Verus 验证后置条件。
+
+接入 Rust 单元时，在所属测试计划加入操作，工具为 `chrono-judge-registration`，参数为 `["rust-contracts", ".chrono-harness/config.json", "UNIT"]`。将 `UNIT` 换成生产项目或脚本 ID，并以 test-execution 边把生产源码连到该计划。首次采用和变更项目或源码登记时，调度参数为 `["rust-contracts", ".chrono-harness/config.json"]` 的全仓操作。使用自定义检查的宿主在自己的登记中完成接入。本地和 CI 使用本仓正式检查入口。
+本仓的唯一 Rust 生产单元是 `kameo`。其测试计划始终执行全仓契约检查，随后验证部署和业务证明根。
