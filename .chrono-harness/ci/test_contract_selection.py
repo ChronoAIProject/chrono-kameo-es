@@ -1,5 +1,5 @@
 import copy
-import importlib.util
+import importlib
 import json
 import subprocess
 import tempfile
@@ -8,11 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 
-spec = importlib.util.spec_from_file_location(
-    "contract_selection", Path(__file__).with_name("contract-selection.py")
-)
-selector = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(selector)
+selector = importlib.import_module("contract-selection")
 
 BASE = "1" * 40
 CANDIDATE = "2" * 40
