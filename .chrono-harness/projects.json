@@ -34,9 +34,11 @@
       "actions": {
         "execute": {
           "operation": "test.contract-selection",
-          "tool": "python3",
+          "tool": "chrono-harness",
           "argv": [
-            "-B",
+            "native-source-v1",
+            "python-unittest",
+            ".chrono-harness/ci/contract-selection.py",
             ".chrono-harness/ci/test_contract_selection.py"
           ]
         }

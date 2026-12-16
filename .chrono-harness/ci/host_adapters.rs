@@ -1,5 +1,6 @@
 //! Deployment checks for the files selected by this host.
 #![allow(unexpected_cfgs)]
+mod host_policy;
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
@@ -222,7 +223,7 @@ mod native {
         }
     }
 
-    fn roadmap_digest(source: &str) -> String {
+    pub(super) fn roadmap_digest(source: &str) -> String {
         use sha2::{Digest, Sha256};
         Sha256::digest(source.as_bytes())
             .iter()
