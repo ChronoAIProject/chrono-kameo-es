@@ -42,10 +42,14 @@
       "acceptance": [
         "Enqueue reports a Redis message ID. Committing an order returns its revision. Retrying the same shipment adds no second event.",
         "Consumers can reclaim abandoned messages. A command is acknowledged after publishing the notice and a notice after projecting at least its revision. Reconciliation repairs missed notices.",
-        "A typed MongoDB lookup distinguishes missing, behind and ready in one read and propagates storage and document errors."
+        "A typed MongoDB lookup distinguishes missing, behind and ready in one read and propagates storage and document errors.",
+        "A service can distinguish unconfirmed writes from committed shipments with unconfirmed notifications. Recovery reconciles missing projections without repeating commands.",
+        "A bounded consumer drains on shutdown. Pending, invalid and slow deliveries remain identifiable and recoverable. Retention protects unread and pending work in all required groups.",
+        "A standalone consumer installs the Git release, reads projections without write privileges and demonstrates upgrade and rollback boundaries. The order workload measures per-request visibility and recovery."
       ],
       "evidence": [
-        "https://github.com/ChronoAIProject/chrono-kameo-es/issues/85"
+        "https://github.com/ChronoAIProject/chrono-kameo-es/issues/85",
+        "https://github.com/ChronoAIProject/chrono-kameo-es/issues/97"
       ]
     },
     {
@@ -144,7 +148,8 @@
       ],
       "load": [
         "acceptance::order_load_growth_and_restart",
-        "cqrs::tests::cqrs_measures_commits_projections_and_queries"
+        "cqrs::tests::cqrs_measures_commits_projections_and_queries",
+        "cqrs::service_tests::order_service_visibility"
       ],
       "recovery": [
         "tests::reconcile_restarts_and_rebuilds_committed_orders",
@@ -215,10 +220,12 @@
       ".chrono-harness/ci/host_adapters.rs",
       "examples/order/acceptance.rs",
       "examples/order/cqrs_tests.rs",
+      "examples/order/service_tests.rs",
       "examples/order_cluster/regressions.rs",
       "examples/order_cluster/regressions/mongo_link.rs",
       "src/modes_tests.rs",
       "src/queue/tests.rs",
+      "src/retention_tests.rs",
       "src/tests.rs"
     ]
   }

@@ -788,6 +788,28 @@
       }
     },
     {
+      "path": "docs/cqrs-service.md",
+      "owner": "host",
+      "surface": "documentation",
+      "cost": "unmeasured",
+      "edges": [],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "docs/stream-retention.md",
+      "owner": "host",
+      "surface": "documentation",
+      "cost": "unmeasured",
+      "edges": [],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
       "path": "docs/storage-contracts.md",
       "owner": "host",
       "surface": "documentation",
@@ -834,6 +856,22 @@
       "path": "examples/order/cqrs.rs",
       "owner": "kameo",
       "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:kameo-tests"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "examples/order/service_tests.rs",
+      "owner": "kameo-tests",
+      "surface": "test",
       "cost": "unmeasured",
       "edges": [
         {
@@ -1582,6 +1620,22 @@
             "operation": "verify.business"
           }
         ]
+      }
+    },
+    {
+      "path": "src/retention_tests.rs",
+      "owner": "kameo-tests",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:kameo-tests"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
       }
     },
     {

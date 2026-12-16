@@ -76,6 +76,61 @@ pub(crate) fn claim_idle_ms(nanos: u128) -> u128 {
     }
 }
 
+/// Automatic recovery includes the initial delivery and at most two retries.
+/// Keep locally running work out of the retry path even after its lease expires.
+#[cfg_attr(verus_keep_ghost, verus_spec(retry =>
+    ensures retry == (!active && deliveries < 3)
+))]
+pub(crate) fn retry_pending(deliveries: usize, active: bool) -> bool {
+    !active && deliveries < 3
+}
+
+/// An atomic compare-and-claim. A competing claim invalidates the delivery
+/// count that retry_pending approved, even with a zero idle threshold.
+#[cfg_attr(verus_keep_ghost, verus_spec(script =>
+    ensures script.spec_bytes() ==
+        "local p=redis.call('XPENDING',KEYS[1],ARGV[1],ARGV[4],ARGV[4],1)\nif #p==0 or p[1][4]~=tonumber(ARGV[5]) then return {} end\nreturn redis.call('XCLAIM',KEYS[1],ARGV[1],ARGV[2],ARGV[3],ARGV[4])".spec_bytes()
+))]
+pub(crate) fn reclaim_script() -> &'static str {
+    concat!(
+        "local p=redis.call('XPENDING',KEYS[1],ARGV[1],ARGV[4],ARGV[4],1)\n",
+        "if #p==0 or p[1][4]~=tonumber(ARGV[5]) then return {} end\n",
+        "return redis.call('XCLAIM',KEYS[1],ARGV[1],ARGV[2],ARGV[3],ARGV[4])"
+    )
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(room =>
+    ensures room == (in_flight < limit)
+))]
+pub(crate) fn can_receive(in_flight: usize, limit: usize) -> bool {
+    in_flight < limit
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum FailureKind {
+    MissingMessage,
+    InvalidMessage,
+    MissingPredecessor,
+    Handler,
+    Acknowledge,
+}
+
+/// Only success permits XACK. Preserve an ordering gap separately from other
+/// handler errors without retaining the original diagnostics.
+#[cfg_attr(verus_keep_ghost, verus_spec(reason =>
+    ensures
+        reason.is_none() == result.is_ok(),
+        (reason == Some(FailureKind::MissingPredecessor)) == (result == Err::<(), bool>(true)),
+        (reason == Some(FailureKind::Handler)) == (result == Err::<(), bool>(false))
+))]
+pub(crate) fn acknowledge_processed(result: Result<(), bool>) -> Option<FailureKind> {
+    match result {
+        Ok(()) => None,
+        Err(true) => Some(FailureKind::MissingPredecessor),
+        Err(false) => Some(FailureKind::Handler),
+    }
+}
+
 pub(crate) enum GroupError {
     Missing,
     AlreadyExists,

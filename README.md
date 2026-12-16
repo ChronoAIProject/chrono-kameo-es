@@ -168,7 +168,7 @@ Kafka 的消费组位点保留期也应覆盖最长停机时间。位点过期�
 在业务项目中运行以下命令安装 Git 发行版。Cargo.lock 固定实际采用的提交。
 
 ```sh
-cargo add chrono-kameo-es --git https://github.com/ChronoAIProject/chrono-kameo-es --tag v0.5.1
+cargo add chrono-kameo-es --git https://github.com/ChronoAIProject/chrono-kameo-es --tag v0.6.0
 ```
 
 ```rust,ignore
@@ -248,6 +248,8 @@ let order = Entity::<Order>::open_with_policy(journal, policy);
 遇到旧版本留下的不可回放事件时，从打开流时使用的流 ID 和 `ReplayError::revision` 定位记录。[诊断与恢复](docs/storage-contracts.md#恢复无法回放的历史事件)
 
 ## 订单 CQRS
+
+从 v0.6.0 起可直接安装包含 CQRS 的功能版。旧标签 v0.5.1 不含消息模块。已使用原始事件存储的项目可以保留数据，先用副本验证快照与尾部恢复。[服务接入、停机和升级](docs/cqrs-service.md) · [消费组保留与容量](docs/stream-retention.md)
 
 在仓库根目录运行以下示例。使用独立的 MongoDB 数据库和 Redis 7.2+ 实例，开启 AOF，设置 `maxmemory-policy noeviction`。同一 Redis 实例中，每个应用环境使用不同的 MongoDB 数据库名来隔离消息键。以下顺序假定两条流为空。
 
