@@ -137,7 +137,7 @@
     {
       "path": ".chrono-harness/ci/host_policy.rs",
       "owner": "kameo",
-      "surface": "test",
+      "surface": "product",
       "cost": "unmeasured",
       "edges": [
         {

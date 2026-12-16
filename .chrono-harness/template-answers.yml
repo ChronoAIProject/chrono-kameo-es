@@ -62,4 +62,3 @@ strict_host_adapters:
 tool_install_channels: pinned
 tool_versions: {}
 worktree_maintenance: false
-

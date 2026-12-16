@@ -196,7 +196,6 @@
     ],
     "tests": [
       ".chrono-harness/ci/host_adapters.rs",
-      ".chrono-harness/ci/host_policy.rs",
       "examples/order/acceptance.rs",
       "examples/order_cluster/regressions.rs",
       "examples/order_cluster/regressions/mongo_link.rs",

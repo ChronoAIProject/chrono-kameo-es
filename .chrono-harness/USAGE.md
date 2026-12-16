@@ -1,6 +1,6 @@
 # 使用说明
 
-在仓库根目录运行 `mise trust` 和 `mise run harness-setup`。本仓的 `main` 分支使用已发布的正式组件，供创建新仓时使用。`dev` 分支使用组件开发线发布的预览版。各分支将通道写入安装配置，检出对应提交即可复现该通道。安装器按公开发布时间选择该通道的最新发行，并校验当前平台的 SHA-256。Rust 和 Verus 使用模板登记的配套版本。安装成功后取得的版本和 Linux、macOS SHA-256 存在 `.chrono-harness/state/tool-selection/versions.toml`。检出中的 `.config/mise/conf.d/selected-chrono-harness.toml` 为 mise 提供对应的下载地址。读取 GitHub 分页失败时，安装器退出并保留上次成功的选版。
+首次检出运行 `mise trust` 和 `mise run harness-setup`。本仓从 [固定配方](../.config/mise/conf.d/chrono-harness.toml) 安装工具并校验平台摘要，随后刷新规则、绑定当前仓库与默认分支、链接检查工具。CI 的 [bootstrap.sh](ci/bootstrap.sh) 按同一配方准备登记检查需要的工具。在 chrono-worktree 创建的集成检出中提交候选后运行 `.chrono-harness/bin/chrono-harness check`。验证范围见 [业务证明与服务合约](../docs/business-verification.md)。
 
 ### 保存各工具的版本选择
 
@@ -14,7 +14,7 @@ uvx --from copier==9.19.1 copier update --defaults --vcs-ref :current: \
 mise run harness-setup
 ```
 
-首次检出运行 `mise trust` 和 `mise run harness-setup`。本仓默认安装策略为 `pinned`。固定配方读取 [.config/mise/conf.d/chrono-harness.toml](../.config/mise/conf.d/chrono-harness.toml)。模板答案 `tool_versions` 可以为每个工具选择 stable、preview 或精确标签。临时运行 `CHRONO_TOOL_CHANNEL=preview mise run harness-setup` 会为已选组织工具安装各自最新测试版，也可以把 `preview` 换成 `stable` 或精确的 `v` 标签。再次运行普通安装即可恢复本仓选择。CI 使用 `sh .chrono-harness/install-tools.sh`，支持相同设置。各分支、标签和 detached HEAD 使用相同规则。
+本仓默认安装策略为 `pinned`。模板答案 `tool_versions` 可以为每个工具选择 stable、preview 或精确标签。临时运行 `CHRONO_TOOL_CHANNEL=preview mise run harness-setup` 会为已选组织工具安装各自最新测试版。再次运行普通安装即可恢复本仓选择。
 
 
 安装器查询 GitHub 发行时沿用显式 CI 凭据或本机 `gh` 的 github.com 登录。可运行 `gh auth status --hostname github.com` 核对。没有凭据时，公开查询共用 GitHub 的匿名配额。请勿把令牌写入模板答案或版本文件。

@@ -14,8 +14,19 @@ pub fn setup_sequence(commands: &[String], instructions: bool) -> (accepted: boo
         && (!instructions || commands@[1]@ == "mise exec -- chrono-instructions sync-rules --host-root ."@)),
 {
     if commands.len() != (if instructions { 2usize } else { 1usize }) { return false; }
-    commands[0] == "sh .chrono-harness/install-tools.sh".to_string() && (!instructions
-        || commands[1] == "mise exec -- chrono-instructions sync-rules --host-root .".to_string())
+    commands[0].as_str() == "sh .chrono-harness/install-tools.sh" && (!instructions
+        || commands[1].as_str() == "mise exec -- chrono-instructions sync-rules --host-root .")
+}
+
+pub fn host_inputs() -> [&'static str; 6] {
+    [
+        include_str!("../../.chrono-harness/ci/bootstrap.sh"),
+        include_str!("../../.chrono-harness/setup.sh"),
+        include_str!("../../.config/mise/conf.d/template-bootstrap.toml"),
+        include_str!("../../.github/workflows/dependabot-auto-merge.yml"),
+        include_str!("../../.github/workflows/library.yml"),
+        include_str!("../../.github/workflows/file-checks.yml"),
+    ]
 }
 
 pub fn mise_manifest() -> (s: &'static str) {
@@ -69,16 +80,16 @@ pub fn deployed_fetch() -> (source: &'static str) {
 }
 
 /// The selected installer sources this file before it can trust the distribution binary.
-pub fn fetch_digest_matches(digest: &String) -> (accepted: bool)
+pub fn fetch_digest_matches(digest: &str) -> (accepted: bool)
     ensures accepted == (digest@ == "85a1ffdd09d1ee4bc069af0311ea6e4821f1993f27b92cc41ff9f0b3b6cec100"@),
 {
-    *digest == "85a1ffdd09d1ee4bc069af0311ea6e4821f1993f27b92cc41ff9f0b3b6cec100".to_string()
+    digest == "85a1ffdd09d1ee4bc069af0311ea6e4821f1993f27b92cc41ff9f0b3b6cec100"
 }
 
-pub fn installer_digest_matches(digest: &String) -> (accepted: bool)
+pub fn installer_digest_matches(digest: &str) -> (accepted: bool)
     ensures accepted == (digest@ == "b9fe500e4a89de0b824c63f6f48425fb753e50cdb8dadcf66ce4dc22461b6568"@),
 {
-    *digest == "b9fe500e4a89de0b824c63f6f48425fb753e50cdb8dadcf66ce4dc22461b6568".to_string()
+    digest == "b9fe500e4a89de0b824c63f6f48425fb753e50cdb8dadcf66ce4dc22461b6568"
 }
 
 pub fn deployed_roadmap() -> (&'static str, &'static str) {
@@ -86,10 +97,10 @@ pub fn deployed_roadmap() -> (&'static str, &'static str) {
 }
 
 /// The native caller hashes the actual UTF-8 bytes embedded above.
-pub fn roadmap_matches(script: &String, workflow: &String) -> (accepted: bool)
+pub fn roadmap_matches(script: &str, workflow: &str) -> (accepted: bool)
     ensures accepted == (script@ == "42758eb3b762093ec764d7c1b83e5c3d67122eee1379e4d9838839557ac6345b"@ && workflow@ == "dcd43c61a6d8b85f3a009aeec7d30a6836dd7a58f65a8d557e7a65ed6108a8d1"@),
 {
-    *script == "42758eb3b762093ec764d7c1b83e5c3d67122eee1379e4d9838839557ac6345b".to_string() && *workflow == "dcd43c61a6d8b85f3a009aeec7d30a6836dd7a58f65a8d557e7a65ed6108a8d1".to_string()
+    script == "42758eb3b762093ec764d7c1b83e5c3d67122eee1379e4d9838839557ac6345b" && workflow == "dcd43c61a6d8b85f3a009aeec7d30a6836dd7a58f65a8d557e7a65ed6108a8d1"
 }
 }
 
@@ -294,8 +305,8 @@ mod native {
             roadmap_matches(&script_hash, &workflow_hash),
             "roadmap.cjs or issue-roadmap.yml differs from the selected template"
         );
-        assert!(!roadmap_matches(&String::new(), &workflow_hash));
-        assert!(!roadmap_matches(&script_hash, &String::new()));
+        assert!(!roadmap_matches("", &workflow_hash));
+        assert!(!roadmap_matches(&script_hash, ""));
     }
     fn setup_matches(source: &str, instructions: bool) -> bool {
         let Ok(doc) = source.parse::<toml::Table>() else {
