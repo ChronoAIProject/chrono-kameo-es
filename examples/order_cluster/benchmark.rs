@@ -118,14 +118,14 @@ pub(super) fn measure(
 
 type Ranking = Vec<(String, i64)>;
 
-// verus-boundary 566d94639e531150256a8802c071e3253539c7b09651cb29058ef15221dd7e96 Exchange phase commands and compare node replies with the verified expected_ranking.
+// verus-boundary 5e669fbd7efb08ae31ccdd30a9129ee76aa556157251f1251d3421002aa153ce Exchange phase commands and compare node replies with the verified expected_ranking.
 fn workloads(
     nodes: &mut [(Node, Ready)],
     season: &str,
     load: Load,
 ) -> StoreResult<(Vec<Phase>, Ranking)> {
     let ranking = expected_ranking(load.results);
-    let top = serde_json::to_string(&ranking[..ranking.len().min(10)])?;
+    let top = serde_json::to_string(&ranking[..live_policy::top_count(ranking.len())])?;
     let mut phases = Vec::new();
     for (phase, count, expected) in [
         ("ingest", load.results, "[]"),

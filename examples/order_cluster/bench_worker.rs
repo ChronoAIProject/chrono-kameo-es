@@ -16,14 +16,14 @@ enum Phase {
 }
 
 impl Phase {
-    // verus-boundary f554101a685458e1b989264293f00093c2c64223e0134fdc82f3963955408b94 Decode phase arguments and expected ranking JSON from the worker protocol.
+    // verus-boundary a1e79542182b82b1ba41c0123adba029b7f82d24fc5539d4bfd4c53e552ab19f Decode phase arguments and expected ranking JSON from the worker protocol.
     fn parse(name: &str, expected: &str) -> StoreResult<Self> {
         match name {
             "ingest" if expected == "[]" => Ok(Self::Ingest),
             "duplicate" if expected == "[]" => Ok(Self::Duplicate),
             "top" => {
                 let rows: Vec<(String, i64)> = serde_json::from_str(expected)?;
-                if rows.len() > 10 {
+                if rows.len() != live_policy::top_count(rows.len()) {
                     return Err("expected top ten contains more than ten entries".into());
                 }
                 Ok(Self::Top(rows))
@@ -34,7 +34,7 @@ impl Phase {
         }
     }
 
-    // verus-boundary 77d9f35b9467bbacbb87c85c40ade8996a5d476e179267378abc56afc773bf11 Time score or top RPCs against the verified fixture and serialized ranking.
+    // verus-boundary e4221c23c9efd398fc52cf25b867c40d6ce4d58e07b936edd9dfe33079f51b16 Time score or top RPCs against the verified fixture and serialized ranking.
     async fn sample(
         &self,
         database: &Database,
@@ -45,7 +45,7 @@ impl Phase {
         let elapsed = match self {
             Self::Top(expected) => {
                 let start = Instant::now();
-                let actual = leaderboard::top(database, season, 10).await?;
+                let actual = leaderboard::top(database, season, live_policy::TOP_LIMIT).await?;
                 let elapsed = start.elapsed();
                 if &actual != expected {
                     return Err(format!(

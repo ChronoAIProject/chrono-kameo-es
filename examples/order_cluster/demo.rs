@@ -74,7 +74,7 @@ pub(super) fn configure(nodes: &mut [(Node, Ready)]) -> StoreResult<Members> {
     Ok(members)
 }
 
-// verus-boundary db711c694c99c2d119c9e4bb8bcf2283976e124c0bbdb6ec0fb6445ee2d70c2f Exercise process loss and validate real actor replies via one_commit and recovered_shipment.
+// verus-boundary 97b8e46154233306e4695924e4e1b0b4fdbfdf753b1bc79e365e5768c968fad3 Exercise process loss and validate real actor replies via one_commit and recovered_shipment.
 pub(super) fn ship_and_recover(mut nodes: Vec<(Node, Ready)>, id: &str) -> StoreResult<()> {
     let members = member_list(&nodes);
     let (host, _) = owner(id, &members).ok_or("missing order host")?;
@@ -93,9 +93,7 @@ pub(super) fn ship_and_recover(mut nodes: Vec<(Node, Ready)>, id: &str) -> Store
     require(
         board_policy::one_commit(&outcomes, "accepted revision=1", "already shipped")
             && replies.iter().all(|reply| {
-                reply.host == host
-                    && reply.actor == *actor
-                    && matches!(reply.route.as_str(), "activate" | "lookup")
+                board_policy::same_destination(host, actor, &reply.host, &reply.actor, &reply.route)
             }),
         || format!("three entries expected one shipment on the same Actor at {host}: {replies:?}"),
     )?;
@@ -208,7 +206,7 @@ fn play_final_after_failover(nodes: &mut Vec<(Node, Ready)>, season: &str) -> St
     Ok(())
 }
 
-// verus-boundary 28a7395cc2f9b2d52e0d8fa326afcc5a23d2118fcd05f47a2fe2d65edb8c27f3 Drive settings races, viewer sessions and durable counters across live child pipes.
+// verus-boundary c8fba640b8c5967a1f8479d549d55140976577f9dbaa9e6f51fe3200548d3143 Drive settings races, viewer sessions and durable counters across live child pipes.
 pub(super) fn tournament(mut nodes: Vec<(Node, Ready)>, season: &str) -> StoreResult<()> {
     println!("Season {season}: publish two places using a versioned MongoDB document.");
     nodes[0]
@@ -250,12 +248,10 @@ pub(super) fn tournament(mut nodes: Vec<(Node, Ready)>, season: &str) -> StoreRe
     let update = format!("set-board {season} 1 1");
     nodes[1].0.send(&update)?;
     nodes[2].0.send(&update)?;
-    let mut replies = [nodes[1].0.line()?, nodes[2].0.line()?];
-    replies.sort_unstable();
-    require(
-        replies == ["error=settings version conflict", "settings=2"],
-        || format!("expected exactly one settings update, got {replies:?}"),
-    )?;
+    let replies = [nodes[1].0.line()?, nodes[2].0.line()?];
+    require(board_policy::one_update(&replies[0], &replies[1]), || {
+        format!("expected exactly one settings update, got {replies:?}")
+    })?;
     nodes[2]
         .0
         .expect(&format!("settings {season}"), "settings=2 places=1")?;

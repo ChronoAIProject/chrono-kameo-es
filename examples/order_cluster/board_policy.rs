@@ -83,6 +83,29 @@ pub(crate) fn one_commit(replies: &[&str], first: &str, retry: &str) -> bool {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok == (reported@ == host@ && actor@ == expected_actor@ &&
+        (route@ == "activate"@ || route@ == "lookup"@))
+))]
+pub(crate) fn same_destination(
+    host: &str,
+    expected_actor: &str,
+    reported: &str,
+    actor: &str,
+    route: &str,
+) -> bool {
+    reported == host && actor == expected_actor && (route == "activate" || route == "lookup")
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok == ((left@ == "settings=2"@ && right@ == "error=settings version conflict"@)
+        || (right@ == "settings=2"@ && left@ == "error=settings version conflict"@))
+))]
+pub(crate) fn one_update(left: &str, right: &str) -> bool {
+    let conflict = "error=settings version conflict";
+    (left == "settings=2" && right == conflict) || (right == "settings=2" && left == conflict)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
     ensures ok == (reported@ == host@ && actor@ != stopped@ && result@ == "already shipped"@
         && (prior.is_none() || prior.unwrap()@ == actor@))
 ))]

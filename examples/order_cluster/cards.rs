@@ -10,7 +10,6 @@ use mongodb::Database;
 
 const BOOKMARK_SECONDS: u32 = 86_400;
 const CARD_IDLE_SECONDS: u32 = 60;
-const MAX_CACHED_BYTES: usize = 4096;
 
 // verus-boundary c79b9b416aa2e0c086a9eb9f92184479c1f5f72b7255e12f81276f5edd93fefa Send a Redis SET with the bounded account key and bookmark expiry.
 pub(super) async fn save(
@@ -49,7 +48,7 @@ pub(super) async fn resume(
     Ok(season)
 }
 
-// verus-boundary f6381008639fe3692e953ac34c79e850a0771575cc67ec9ea66f4600175b204b Query Redis GETEX or MongoDB and serialize a bounded card for opportunistic cache fill.
+// verus-boundary 7585c3b16befa0331082db82b35f0e0460cc41b824f2298d83bd34ca43e18cd4 Query Redis GETEX or MongoDB and serialize a bounded card for opportunistic cache fill.
 pub(super) async fn read(
     redis: &mut CommandConnection,
     db: &Database,
@@ -91,7 +90,7 @@ pub(super) async fn read(
         return Ok("card=unpublished source=mongo".into());
     };
     let body = serde_json::to_string(&card)?;
-    if let Some(key) = cache_key.filter(|_| body.len() <= MAX_CACHED_BYTES) {
+    if let Some(key) = super::live_policy::cache_fill(cache_key, body.len()) {
         if let Err(error) = redis
             .query::<()>(
                 redis::cmd("SET")

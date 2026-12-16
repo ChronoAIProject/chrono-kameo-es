@@ -9,6 +9,26 @@ pub const PEERS: usize = 3;
 pub const MAX_OPERATIONS: usize = 1_000_000;
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const MAX_CLIENTS: usize = 256;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const TOP_LIMIT: u32 = 10;
+
+#[cfg_attr(verus_keep_ghost, verus_spec(count =>
+    ensures count == if rows <= 10 { rows } else { 10usize }
+))]
+pub(crate) fn top_count(rows: usize) -> usize {
+    rows.min(TOP_LIMIT as usize)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(key =>
+    ensures key == if bytes <= 4096 { candidate } else { None }
+))]
+pub(crate) fn cache_fill(candidate: Option<String>, bytes: usize) -> Option<String> {
+    if bytes <= 4096 {
+        candidate
+    } else {
+        None
+    }
+}
 
 #[cfg_attr(verus_keep_ghost, verus_spec(valid =>
     ensures valid == (3 <= count <= 1_000_000)
