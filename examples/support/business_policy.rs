@@ -140,7 +140,10 @@ pub(crate) fn order_stream(id: &str) -> String {
     stream
 }
 
-#[cfg_attr(not(verus_keep_ghost), derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    not(verus_keep_ghost),
+    derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)
+)]
 pub(crate) struct Notice {
     pub(crate) id: String,
     pub(crate) revision: i64,
@@ -154,12 +157,15 @@ pub(crate) enum Shipment {
 // A rejected retry needs the journal's confirmation before publishing another notice.
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
     ensures
-        result.is_ok() ==> result.unwrap().id@ == id@,
+        result.is_ok() ==> result.unwrap().id@ == id@ && result.unwrap().revision > 0,
         match shipment {
-            Shipment::Committed(rev) => result.is_ok() && result.unwrap().revision == rev,
+            Shipment::Committed(rev) => {
+                &&& result.is_ok() == (rev > 0)
+                &&& result.is_ok() ==> result.unwrap().revision == rev
+            }
             Shipment::Restored { shipped, revision } => {
-                &&& result.is_ok() == shipped
-                &&& shipped ==> result.unwrap().revision == revision
+                &&& result.is_ok() == (shipped && revision > 0)
+                &&& result.is_ok() ==> result.unwrap().revision == revision
                 &&& !shipped ==> result == Result::<Notice, _>::Err("shipment not confirmed")
             }
         }
@@ -175,7 +181,7 @@ pub(crate) fn shipment_notice(id: &str, shipment: Shipment) -> Result<Notice, &'
     };
     Ok(Notice {
         id: id.to_owned(),
-        revision,
+        revision: require_projected_revision(revision)?,
     })
 }
 
@@ -221,15 +227,83 @@ pub(crate) fn has_projection(revision: i64) -> bool {
     revision > 0
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    ensures result.is_err() == (head < 0),
+        result.is_ok() ==> result.unwrap() == (head > 0)
+))]
+pub(crate) fn check_order_head(head: i64) -> Result<bool, &'static str> {
+    if head < 0 {
+        return Err("negative order stream head");
+    }
+    Ok(has_projection(head))
+}
+
+pub(crate) enum ProjectionOutcome {
+    Empty,
+    Current,
+    Repaired,
+    Failed,
+}
+
+#[cfg_attr(
+    not(verus_keep_ghost),
+    derive(Clone, Copy, Debug, Default, PartialEq, Eq)
+)]
+pub(crate) struct BatchCounts {
+    pub(crate) scanned: usize,
+    pub(crate) current: usize,
+    pub(crate) repaired: usize,
+    pub(crate) failed: usize,
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(next =>
     ensures
-        next.is_some() == (count as int + (if revision > 0 { 1int } else { 0int }) <= usize::MAX as int),
-        next.is_some() ==> next.unwrap() as int == count as int + (if revision > 0 { 1int } else { 0int })
+        next.is_some() == (counts.scanned < usize::MAX &&
+            (outcome == ProjectionOutcome::Current ==> counts.current < usize::MAX) &&
+            (outcome == ProjectionOutcome::Repaired ==> counts.repaired < usize::MAX) &&
+            (outcome == ProjectionOutcome::Failed ==> counts.failed < usize::MAX)),
+        next.is_some() ==> {
+            &&& next.unwrap().scanned as int == counts.scanned as int + 1
+            &&& next.unwrap().current as int == counts.current as int + if outcome == ProjectionOutcome::Current { 1int } else { 0int }
+            &&& next.unwrap().repaired as int == counts.repaired as int + if outcome == ProjectionOutcome::Repaired { 1int } else { 0int }
+            &&& next.unwrap().failed as int == counts.failed as int + if outcome == ProjectionOutcome::Failed { 1int } else { 0int }
+        }
 ))]
-pub(crate) fn count_projection(count: usize, revision: i64) -> Option<usize> {
-    if has_projection(revision) {
-        count.checked_add(1)
+pub(crate) fn count_projection(
+    counts: BatchCounts,
+    outcome: ProjectionOutcome,
+) -> Option<BatchCounts> {
+    let mut counts = counts;
+    counts.scanned = counts.scanned.checked_add(1)?;
+    match outcome {
+        ProjectionOutcome::Empty => {}
+        ProjectionOutcome::Current => counts.current = counts.current.checked_add(1)?,
+        ProjectionOutcome::Repaired => counts.repaired = counts.repaired.checked_add(1)?,
+        ProjectionOutcome::Failed => counts.failed = counts.failed.checked_add(1)?,
+    }
+    Some(counts)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    ensures
+        result.is_some() == (total as int + counts.current as int + counts.repaired as int <= usize::MAX as int),
+        result.is_some() ==> result.unwrap() as int == total as int + counts.current as int + counts.repaired as int
+))]
+pub(crate) fn reconciled_orders(total: usize, counts: &BatchCounts) -> Option<usize> {
+    total
+        .checked_add(counts.current)?
+        .checked_add(counts.repaired)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(size =>
+    ensures
+        size <= limit, size as int <= remaining as int,
+        size == limit || size as int == remaining as int
+))]
+pub(crate) fn recovery_limit(remaining: u64, limit: u32) -> u32 {
+    if remaining < limit as u64 {
+        remaining as u32
     } else {
-        Some(count)
+        limit
     }
 }

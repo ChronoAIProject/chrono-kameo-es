@@ -1,14 +1,16 @@
 //! Three local order processes. Persistent commands use MONGODB_URI.
 use chrono_kameo_es::{
-    projection::MongoProjection, providers, queue, CommandError, Entity, Journal, StoreResult,
+    projection::{MongoProjection, QueryResult},
+    providers, queue, CommandError, Entity, Journal, StoreResult,
 };
 use kameo::{
     actor::{ActorRef, Spawn},
+    error::SendError,
     message::{Context, Message},
     Actor,
 };
 use mongodb::{
-    bson::doc,
+    bson::{doc, Document},
     options::{
         Acknowledgment, Collation, CollectionOptions, ReadConcern, ReadPreference,
         SelectionCriteria, WriteConcern,
@@ -17,7 +19,12 @@ use mongodb::{
 };
 use serde::Deserialize;
 use serde_json::json;
-use std::{collections::HashMap, num::NonZeroUsize, ops::Range, time::Duration};
+use std::{
+    collections::HashMap,
+    num::{NonZeroU32, NonZeroUsize},
+    ops::Range,
+    time::Duration,
+};
 
 // In simple (binary) collation, this range contains exactly the order namespace.
 const ORDER_STREAMS: Range<&str> = "order/".."order0";
@@ -29,7 +36,10 @@ mod acceptance;
 mod business_policy;
 #[path = "order/cqrs.rs"]
 mod cqrs;
-use business_policy::{require_projected_revision, write_mode, Request, WriteMode};
+use business_policy::{
+    count_projection, reconciled_orders, recovery_limit, require_projected_revision, write_mode,
+    BatchCounts, ProjectionOutcome, Request, WriteMode,
+};
 #[path = "order/instances.rs"]
 mod instances;
 #[path = "support/order.rs"]
@@ -100,18 +110,40 @@ async fn write_behind_order(
     Entity::write_behind_with_queue(journal, capacity, false, queue).await
 }
 
-// verus-boundary 94a30332ccc67263ad71014d853d5cde0483946108076a150c35201b5e58778d Drive Kameo Ship and Flush requests before printing the acknowledged revision.
+// verus-boundary c55877aa0db8e7b6b7c697d00c75352ad0e9515150b988ca9d90d8edcb9d5b22 Print the CLI acceptance only after the actor has flushed the selected write mode.
 async fn ship_order(entity: Entity<Order>) -> StoreResult<()> {
-    let actor: ActorRef<OrderActor> = OrderActor::spawn(OrderActor(entity));
-    let revision = actor.ask(Ship).await.map_err(|e| e.to_string())?;
-    actor.ask(Flush).await.map_err(|e| e.to_string())?;
+    let revision = ship_and_flush(entity).await?;
     println!("Accepted revision {revision}");
     Ok(())
 }
 
-// verus-boundary b4ac87cf45bcf395f48c93facb82f238d42a4bf44e619521e55b7fb2f4221183 Configure MongoDB write concern and create the summary index.
+// verus-boundary 96fa5abe065df32a546435d463529ba216bf81bc3912c70000f1b56f385b129f Await Kameo replies and shutdown, preserving handler errors and awaiting write-behind durability.
+async fn ship_and_flush(entity: Entity<Order>) -> Result<i64, CommandError<&'static str>> {
+    let actor: ActorRef<OrderActor> = OrderActor::spawn(OrderActor(entity));
+    let result = match actor.ask(Ship).await {
+        Ok(revision) => actor
+            .ask(Flush)
+            .await
+            .map(|()| revision)
+            .map_err(|e| CommandError::Unavailable(e.to_string().into())),
+        Err(SendError::HandlerError(error)) => Err(error),
+        Err(error) => Err(CommandError::Unavailable(error.to_string().into())),
+    };
+    // A shutdown error cannot revoke an already confirmed command.
+    if let Err(error) = actor.stop_gracefully().await {
+        eprintln!("stopping shipment actor: {error}");
+    }
+    if let Err(error) = actor.wait_for_shutdown_result().await {
+        eprintln!("shipment actor shutdown: {error}");
+    }
+    result
+}
+
+// verus-boundary c77995c3d06a51ef25a03e5d5b5f9fc1625d9c59a7a4fb8a8fb4c9b1b8d545d8 Configure MongoDB write concern and create the summary index.
 async fn order_projection(db: &Database) -> StoreResult<MongoProjection> {
     let options = CollectionOptions::builder()
+        .read_concern(ReadConcern::majority())
+        .selection_criteria(SelectionCriteria::ReadPreference(ReadPreference::Primary))
         .write_concern(
             WriteConcern::builder()
                 .w(Acknowledgment::Majority)
@@ -142,50 +174,140 @@ fn summary(order: &Order) -> serde_json::Value {
     json!({"shipped":order.shipped})
 }
 
-// verus-boundary d82a988732fbcd27be5a6b57b5ae0a008ffe4c13050d46d63137928beca85cd7 Stream MongoDB bindings and replay each provider, counting via count_projection.
-async fn reconcile(db: &Database, settings: &HashMap<String, String>) -> StoreResult<usize> {
-    #[derive(Deserialize)]
-    struct Binding {
-        #[serde(rename = "_id")]
-        stream: String,
-        #[serde(rename = "eventStore")]
-        event_store: String,
-    }
+#[derive(Debug, Default)]
+struct ReconcileBatch {
+    counts: BatchCounts,
+    last_stream: Option<String>,
+    first_failure: Option<String>,
+}
 
-    let target = order_projection(db).await?;
+// verus-boundary b86464b048fca689c82654fb025b8c0811e663fdc270595238016926d85600bd Read the stream bindings from the MongoDB primary with majority read concern.
+fn order_bindings(db: &Database) -> mongodb::Collection<Document> {
     let options = CollectionOptions::builder()
         .read_concern(ReadConcern::majority())
         .selection_criteria(SelectionCriteria::ReadPreference(ReadPreference::Primary))
         .build();
-    let bindings = db.collection_with_options::<Binding>("stateSnapshots", options);
-    let mut cursor = bindings
-        .find(doc! {"_id":{"$gte":ORDER_STREAMS.start,"$lt":ORDER_STREAMS.end}})
+    db.collection_with_options("stateSnapshots", options)
+}
+
+// verus-boundary 8efca4577cf06ab70e43e7a4d84c0121f5bffbc1a00c197c4b5affba762c0871 Read the bound provider's head and the matching summary before replaying a missing or behind order.
+async fn reconcile_order(
+    db: &Database,
+    view: &MongoProjection,
+    settings: &mut HashMap<String, String>,
+    stream: &str,
+    binding: &Document,
+) -> StoreResult<ProjectionOutcome> {
+    let id = stream
+        .strip_prefix(ORDER_STREAMS.start)
+        .ok_or("invalid order stream binding")?;
+    settings.insert(
+        "EVENT_STORE_PROVIDER".into(),
+        binding.get_str("eventStore")?.into(),
+    );
+    let journal = Journal(providers(db, stream, settings)?);
+    let head = journal.0.events.head().await?;
+    if !business_policy::check_order_head(head)? {
+        return Ok(ProjectionOutcome::Empty);
+    }
+    match view.get::<cqrs::Summary>(id, head).await? {
+        QueryResult::Ready { .. } => Ok(ProjectionOutcome::Current),
+        QueryResult::Missing | QueryResult::Behind { .. } => {
+            journal
+                .project_at_least::<Order>(view, id, head, summary)
+                .await?;
+            Ok(ProjectionOutcome::Repaired)
+        }
+    }
+}
+
+/// The position is the full binding key, including a failed order. Restart a new round from None.
+// verus-boundary 8c1ae79929821b31e3e9e8a49b9de15742a315ea85dd97edef433d786f57191b Limit the MongoDB range scan and account for each attempted order using count_projection.
+async fn reconcile_batch(
+    db: &Database,
+    view: &MongoProjection,
+    settings: &HashMap<String, String>,
+    after: Option<&str>,
+    limit: NonZeroU32,
+) -> StoreResult<ReconcileBatch> {
+    let mut range = doc! {"$gte":ORDER_STREAMS.start, "$lt":ORDER_STREAMS.end};
+    if let Some(last) = after {
+        range.insert("$gt", last);
+    }
+    let mut cursor = order_bindings(db)
+        .find(doc! {"_id": range})
         .collation(Collation::builder().locale("simple").build())
         .projection(doc! {"_id":1,"eventStore":1})
         .sort(doc! {"_id":1})
+        .limit(i64::from(limit.get()))
+        .batch_size(limit.get())
         .await?;
-
     let mut settings = settings.clone();
-    let mut count = 0;
+    let mut batch = ReconcileBatch::default();
     while cursor.advance().await? {
         let binding = cursor.deserialize_current()?;
-        let id = binding
-            .stream
-            .strip_prefix(ORDER_STREAMS.start)
-            .ok_or("invalid order stream binding")?;
-        settings.insert("EVENT_STORE_PROVIDER".into(), binding.event_store);
-        let journal = Journal(providers(db, &binding.stream, &settings)?);
-        let revision = project_order(&journal, &target, id)
-            .await
-            .map_err(|error| format!("reconciling order {id:?}: {error}"))?;
-        count = business_policy::count_projection(count, revision)
-            .ok_or("reconciled order count exhausted")?;
+        let stream = binding.get_str("_id")?;
+        let outcome = match reconcile_order(db, view, &mut settings, stream, &binding).await {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                batch
+                    .first_failure
+                    .get_or_insert_with(|| format!("reconciling {stream:?}: {error}"));
+                ProjectionOutcome::Failed
+            }
+        };
+        batch.counts = count_projection(batch.counts, outcome).ok_or("batch count exhausted")?;
+        batch.last_stream = Some(stream.into());
     }
-    Ok(count)
+    Ok(batch)
+}
+
+/// Run once at host startup or explicit recovery, independent of Redis deliveries.
+/// New or changed orders behind the scan position are covered by the next round.
+// verus-boundary 140c16bed3e3878810b413aa972f2457f4277c00a1e0f1e855ce365cc07f2f35 Fix the round budget from MongoDB and hand off each bounded report before continuing.
+async fn recover_on_start(
+    db: &Database,
+    view: &MongoProjection,
+    settings: &HashMap<String, String>,
+    limit: NonZeroU32,
+    mut report: impl FnMut(&ReconcileBatch),
+) -> StoreResult<usize> {
+    let mut remaining = order_bindings(db)
+        .count_documents(doc! {"_id":{"$gte":ORDER_STREAMS.start,"$lt":ORDER_STREAMS.end}})
+        .collation(Collation::builder().locale("simple").build())
+        .await?;
+    let mut after = None;
+    let mut total = 0;
+    let mut failure = None;
+    while let Some(size) = NonZeroU32::new(recovery_limit(remaining, limit.get())) {
+        let batch = reconcile_batch(db, view, settings, after.as_deref(), size).await?;
+        report(&batch);
+        total =
+            reconciled_orders(total, &batch.counts).ok_or("reconciled order count exhausted")?;
+        failure = failure.or(batch.first_failure);
+        after = batch.last_stream;
+        if after.is_none() {
+            break;
+        }
+        remaining -= u64::from(size.get());
+    }
+    match failure {
+        Some(error) => Err(error.into()),
+        None => Ok(total),
+    }
+}
+
+// verus-boundary 006d028689cfd650139f32f370974f5ad3459ab7a043f15da727add10db869db Open the summary index once and report recovery batches on stderr while preserving CLI totals.
+async fn reconcile(db: &Database, settings: &HashMap<String, String>) -> StoreResult<usize> {
+    let view = order_projection(db).await?;
+    recover_on_start(db, &view, settings, NonZeroU32::new(64).unwrap(), |batch| {
+        eprintln!("reconcile {:?} last={:?}", batch.counts, batch.last_stream);
+    })
+    .await
 }
 
 impl Request {
-    // verus-boundary 104a089b67b4aafee6289942c4bae57b90a6e04273983322c86156db076b599d Dispatch a parsed request to the actor or projection clients and print the reply.
+    // verus-boundary e4771b8158a852053bbdc7690f0eee17d90d360fdc7749c4a1804b7b96db8780 Dispatch a parsed request to the actor or projection clients and print the typed reply.
     async fn execute(self) -> StoreResult<()> {
         match self {
             Self::MemoryDemo => ship_order(Entity::memory()).await?,
@@ -202,17 +324,24 @@ impl Request {
                 let count = reconcile(&database().await?, &std::env::vars().collect()).await?;
                 println!("Reconciled {count} orders");
             }
-            Self::Get(id, min) => cqrs::get(&database().await?, &id, min).await?,
+            Self::Get(id, min) => match cqrs::get(&database().await?, &id, min).await? {
+                QueryResult::Missing => println!("Missing"),
+                QueryResult::Behind { revision } => println!("Behind revision {revision}"),
+                QueryResult::Ready { revision, value } => {
+                    println!("Ready revision {revision} shipped={}", value.shipped)
+                }
+            },
             Self::Enqueue(id) => {
                 let commands =
                     cqrs::commands(&database().await?, &std::env::var("REDIS_URL")?).await?;
-                println!("Queued {}", commands.publish(&id).await?);
+                let queued = cqrs::enqueue(&commands, &id).await?;
+                println!("Queued {}", queued.message_id);
             }
             Self::Submit(id) => {
                 let db = database().await?;
                 let notices = cqrs::notices(&db, &std::env::var("REDIS_URL")?).await?;
-                let revision = cqrs::submit(&db, &notices, &id).await?;
-                println!("Committed revision {revision}");
+                let receipt = cqrs::submit(&db, &notices, &id).await?;
+                println!("Committed revision {}", receipt.revision);
             }
             Self::Consume => {
                 let db = database().await?;
@@ -220,7 +349,7 @@ impl Request {
                 let commands = cqrs::commands(&db, &url).await?;
                 let notices = cqrs::notices(&db, &url).await?;
                 match cqrs::consume(&db, &commands, &notices, cqrs::IDLE).await? {
-                    Some(revision) => println!("Committed revision {revision}"),
+                    Some(receipt) => println!("Committed revision {}", receipt.revision),
                     None => println!("No command received"),
                 }
             }
