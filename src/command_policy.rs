@@ -1,7 +1,10 @@
 //! Revision decisions used by command execution, replay and checkpoint cleanup.
 use std::future::Future;
 #[cfg(verus_keep_ghost)]
-use vstd::{future::FutureAdditionalSpecFns, prelude::*};
+use vstd::{
+    future::{FutureAdditionalSpecFns, FutureSpec},
+    prelude::*,
+};
 
 /// Revision zero denotes an empty stream. A new event must have a positive
 /// representable revision, whether it is folded locally or sent to a store.
@@ -15,6 +18,27 @@ pub(crate) fn next_revision(current: i64) -> Option<i64> {
         None
     } else {
         current.checked_add(1)
+    }
+}
+
+/// A negative expectation never matches a stored head. A valid but exhausted
+/// stream is a permanent error, not a conflict that a client should retry.
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    ensures
+        result.is_err() == (expected == i64::MAX),
+        (result == Ok::<Option<i64>, &str>(None)) == (expected < 0),
+        result.is_ok() && result.unwrap().is_some() ==>
+            result.unwrap().unwrap() as int == expected as int + 1,
+        result.is_err() ==> result.unwrap_err()@ == "stream exhausted"@
+))]
+pub(crate) fn append_revision(expected: i64) -> Result<Option<i64>, &'static str> {
+    if expected < 0 {
+        Ok(None)
+    } else {
+        match next_revision(expected) {
+            Some(next) => Ok(Some(next)),
+            None => Err("stream exhausted"),
+        }
     }
 }
 
@@ -52,18 +76,18 @@ pub(crate) fn replay_page(after: i64, end: i64) -> Option<ReplayPage> {
 
 #[cfg_attr(verus_keep_ghost, verus_spec(step =>
     ensures
-        page.end == old(page).end,
+        final(page).end == old(page).end,
         0 <= old(page).applied <= old(page).seen <= old(page).end ==>
-            0 <= old(page).applied <= page.applied <= page.seen <= page.end,
-        matches!(step, PageStep::Invalid) == !(old(page).seen < revision <= page.end),
-        matches!(step, PageStep::Invalid) ==> page.seen == old(page).seen && page.applied == old(page).applied,
-        !matches!(step, PageStep::Invalid) ==> page.seen == revision,
+            0 <= old(page).applied <= final(page).applied <= final(page).seen <= final(page).end,
+        matches!(step, PageStep::Invalid) == !(old(page).seen < revision <= old(page).end),
+        matches!(step, PageStep::Invalid) ==> *final(page) == *old(page),
+        !matches!(step, PageStep::Invalid) ==> final(page).seen == revision,
         matches!(step, PageStep::Fold) == (
             old(page).applied == old(page).seen && old(page).applied >= 0 &&
-            revision as int == old(page).applied as int + 1 && revision <= page.end),
-        matches!(step, PageStep::Fold) ==> page.applied == revision,
-        matches!(step, PageStep::Skip) ==> page.applied == old(page).applied,
-        old(page).applied < old(page).seen ==> page.applied < page.seen
+            revision as int == old(page).applied as int + 1 && revision <= old(page).end),
+        matches!(step, PageStep::Fold) ==> final(page).applied == revision,
+        matches!(step, PageStep::Skip) ==> final(page).applied == old(page).applied,
+        old(page).applied < old(page).seen ==> final(page).applied < final(page).seen
 ))]
 pub(crate) fn observe(page: &mut ReplayPage, revision: i64) -> PageStep {
     if revision <= page.seen || revision > page.end {
@@ -121,6 +145,72 @@ pub(crate) fn checkpoint_due(revision: i64, snapshot: i64, count: Option<usize>)
     }
 }
 
+pub(crate) const IDLE_SECONDS: u64 = 5;
+
+#[cfg_attr(verus_keep_ghost, verus_spec(enabled =>
+    ensures enabled == (idle_ns > 0)
+))]
+pub(crate) fn valid_interval(idle_ns: u128) -> bool {
+    idle_ns > 0
+}
+
+pub(crate) enum Maintenance {
+    WaitForWrite,
+    WaitForIdle,
+    Drain,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(action =>
+    ensures
+        (action is WaitForWrite) == !more,
+        (action is WaitForIdle) == (more && !count_trigger),
+        (action is Drain) == (more && count_trigger)
+))]
+pub(crate) fn after_checkpoint(more: bool, count_trigger: bool) -> Maintenance {
+    if !more {
+        Maintenance::WaitForWrite
+    } else if count_trigger {
+        Maintenance::Drain
+    } else {
+        Maintenance::WaitForIdle
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct CheckpointProgress {
+    pub(crate) revision: i64,
+    pub(crate) snapshot: i64,
+    pub(crate) confirmed: Option<i64>,
+}
+
+/// A replayed head may be ahead of the last acknowledged queue item.
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    ensures
+        final(progress).snapshot == old(progress).snapshot,
+        final(progress).revision == head,
+        final(progress).confirmed == Some(receipt)
+))]
+pub(crate) fn record_confirmation(progress: &mut CheckpointProgress, head: i64, receipt: i64) {
+    progress.revision = head;
+    progress.confirmed = Some(receipt);
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(run =>
+    ensures
+        *final(snapshot) == if *old(snapshot) < progress.snapshot { progress.snapshot } else { *old(snapshot) },
+        run == (drain || (every.is_some() && every.unwrap() > 0 &&
+            progress.revision as int >= *final(snapshot) as int + every.unwrap() as int))
+))]
+pub(crate) fn checkpoint_now(
+    progress: CheckpointProgress,
+    snapshot: &mut i64,
+    drain: bool,
+    every: Option<usize>,
+) -> bool {
+    *snapshot = (*snapshot).max(progress.snapshot);
+    drain || checkpoint_due(progress.revision, *snapshot, every)
+}
+
 /// The head can still be redelivered. Keep it until a receipt confirms it.
 #[cfg_attr(verus_keep_ghost, verus_spec(limit =>
     ensures limit >= 0, revision > 0 ==> limit as int + 1 == revision,
@@ -172,16 +262,44 @@ pub(crate) fn checkpoint_limit(snapshot: i64, receipt: Option<i64>) -> i64 {
 
 #[cfg_attr(verus_keep_ghost, verus_spec(limit =>
     ensures
-        limit.is_some() == (capacity > 0 && confirmed > 0 && head >= capacity as int),
+        limit.is_some() == (prune && capacity > 0 && confirmed > 0 && head >= capacity as int),
         limit.is_some() ==> 0 < limit.unwrap() <= confirmed,
         limit.is_some() ==> limit.unwrap() as int <= head as int - capacity as int + 1,
         limit.is_some() ==> limit.unwrap() == confirmed || limit.unwrap() as int == head as int - capacity as int + 1
 ))]
-pub(crate) fn capacity_cleanup_limit(head: i64, capacity: u32, confirmed: i64) -> Option<i64> {
-    if capacity == 0 || confirmed <= 0 || head < capacity as i64 {
+pub(crate) fn capacity_cleanup_limit(
+    head: i64,
+    capacity: u32,
+    confirmed: i64,
+    prune: bool,
+) -> Option<i64> {
+    if !prune || capacity == 0 || confirmed <= 0 || head < capacity as i64 {
         return None;
     }
     Some(confirmed.min(head - capacity as i64 + 1))
+}
+
+/// The standalone writer can recycle its own confirmed head, but not a foreign head.
+#[cfg_attr(verus_keep_ghost, verus_spec(end =>
+    ensures
+        end.is_some() == (prune && full),
+        end.is_some() ==> end.unwrap() >= 0,
+        end.is_some() && head > 0 ==> end.unwrap() as int >= head as int - 1,
+        end.is_some() && receipt.is_some() ==> end.unwrap() >= receipt.unwrap(),
+        end.is_some() && end.unwrap() > 0 ==>
+            end.unwrap() as int + 1 == head || receipt == Some(end.unwrap())
+))]
+pub(crate) fn standalone_cleanup(
+    prune: bool,
+    full: bool,
+    head: i64,
+    receipt: Option<i64>,
+) -> Option<i64> {
+    if prune && full {
+        Some(receipt.unwrap_or(0).max(before(head)))
+    } else {
+        None
+    }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(done =>
@@ -198,12 +316,35 @@ pub struct Versioned<A> {
     pub state: A,
 }
 
+/// A failed fold or an interrupted admission leaves the local state absent.
+pub(crate) struct Local<A> {
+    pub(crate) current: Option<Versioned<A>>,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(local => ensures local.current == Some(current)))]
+pub(crate) fn local_state<A>(current: Versioned<A>) -> Local<A> {
+    Local {
+        current: Some(current),
+    }
+}
+
+impl<A> Local<A> {
+    #[cfg_attr(verus_keep_ghost, verus_spec(revision =>
+        ensures
+            revision.is_some() == self.current.is_some(),
+            revision.is_some() ==> revision.unwrap() == self.current.unwrap().revision
+    ))]
+    pub(crate) fn revision(&self) -> Option<i64> {
+        Some(self.current.as_ref()?.revision)
+    }
+}
+
 /// Only an affirmative append response may publish the staged fold.
 #[cfg_attr(verus_keep_ghost, verus_spec(published =>
     ensures
         published == acknowledged,
-        published ==> *current == staged,
-        !published ==> *current == *old(current)
+        published ==> *final(current) == staged,
+        !published ==> *final(current) == *old(current)
 ))]
 pub(crate) fn publish_durable<A>(
     current: &mut Versioned<A>,
@@ -231,7 +372,7 @@ pub(crate) enum Refreshed {
         matches!(result, Refreshed::Regressed) == (after < before)
 ))]
 pub(crate) fn refreshed(before: i64, after: i64) -> Refreshed {
-    if after > before {
+    if advances(before, after) {
         Refreshed::Advanced
     } else if after == before {
         Refreshed::SameRevision
@@ -240,12 +381,34 @@ pub(crate) fn refreshed(before: i64, after: i64) -> Refreshed {
     }
 }
 
+/// Compare strictly against the last applied revision, including any tail
+/// already folded after the previous snapshot.
+#[cfg_attr(verus_keep_ghost, verus_spec(advanced =>
+    ensures advanced == (candidate > previous)
+))]
+pub(crate) fn advances(previous: i64, candidate: i64) -> bool {
+    candidate > previous
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(next =>
+    ensures
+        next.is_some() == (attempts < 3),
+        next.is_some() ==> next.unwrap() as int == attempts as int + 1 && next.unwrap() <= 3
+))]
+pub(crate) fn snapshot_reload(attempts: usize) -> Option<usize> {
+    if attempts < 3 {
+        Some(attempts + 1)
+    } else {
+        None
+    }
+}
+
 /// A user fold can mutate before failing, and a cancelled queue admission may
 /// have reached the broker. Move state out of the handle before either action.
 /// Only the caller's success path puts the staged state back.
 #[cfg_attr(verus_keep_ghost, verus_spec(staged =>
     ensures
-        current.is_none(),
+        final(current).is_none(),
         staged.is_some() == old(current).is_some(),
         staged.is_some() ==> staged.unwrap().state == old(current).unwrap().state,
         staged.is_some() ==> staged.unwrap().revision == next
@@ -384,9 +547,14 @@ pub(crate) fn prune_through(plan: &Checkpoint) -> i64 {
 }
 
 /// Run a dependent operation only after the source confirms its result.
+/// Both futures must satisfy the standard poll contract for their reported output.
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
-    requires forall|value: T| first.awaited() && first@ == Ok::<T,E>(value)
-        ==> #[trigger] then.requires((value,)),
+    requires
+        first.obeys_future_laws(),
+        forall|value: T| first.awaited() && first@ == Ok::<T,E>(value)
+            ==> #[trigger] then.requires((value,)),
+        forall|value: T, next: N| first@ == Ok::<T,E>(value) &&
+            #[trigger] then.ensures((value,), next) ==> next.obeys_future_laws(),
     ensures first.awaited(),
             match first@ {
                 Err(error) => result == Result::<U, E>::Err(error),

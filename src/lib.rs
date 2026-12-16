@@ -22,7 +22,7 @@ pub use redis::RedisStreamFull;
 #[cfg(test)]
 mod tests;
 
-pub const PAGE: usize = 256;
+pub use recovery_policy::storage_policy::PAGE;
 pub type StoreResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
 #[derive(Debug, PartialEq, Eq, Clone, Serialize, Deserialize)]
@@ -42,6 +42,7 @@ pub trait EventStore: Send + Sync {
     /// Validate a serialized event before a write-behind queue admits it.
     /// Implementations use this hook for limits that are cheaper and safer to
     /// check before the caller observes queue admission.
+    // verus-boundary 22e7095ba294f0a6445ee5b4c7967fa0d3e7df1cf88d540a3022019fa55c7b08 Default EventStore hook has no backend-specific payload restriction.
     fn validate_payload(&self, _payload: &str) -> StoreResult<()> {
         Ok(())
     }
@@ -50,6 +51,7 @@ pub trait EventStore: Send + Sync {
     /// One ordered page whose events have reached the store's durability policy.
     /// The default assumes that confirming its last record confirms earlier writes.
     /// An empty page lets catch-up detect concurrent pruning.
+    // verus-boundary 4449e91498185347ca6835a8ed403fe58b50dd7c95da8ff572e2555fb72d356f Calls the store's page reader and durability barrier for the last record.
     async fn read_for_replay(&self, after: i64, through: i64) -> StoreResult<Vec<Record>> {
         let page = self.read(after, through).await?;
         match page.last() {
@@ -60,15 +62,16 @@ pub trait EventStore: Send + Sync {
     /// Verify an earlier append on redelivery. Implementations with reads that
     /// can observe unconfirmed writes must add a durability barrier for
     /// this exact record.
+    // verus-boundary 4836b3b3ca1368b6968ad221c7cd5ffb4a09e356ff74e23d5ed253c93bdb54a2 Reads the confirmation_start interval and passes the actual record to pending_matches.
     async fn confirmed(&self, record: &Record) -> StoreResult<bool> {
-        if record.revision < 1 {
+        let Some(after) = recovery_policy::confirmation_start(record.revision) else {
             return Ok(false);
-        }
-        Ok(self
-            .read(record.revision - 1, record.revision)
-            .await?
-            .first()
-            == Some(record))
+        };
+        let page = self.read(after, record.revision).await?;
+        Ok(recovery_policy::storage_policy::pending_matches(
+            page.first(),
+            record,
+        ))
     }
     /// Remove at most one page. The caller must bound removal by a durable
     /// snapshot and, for FIFO streams, by confirmed queue consumption.
@@ -77,6 +80,7 @@ pub trait EventStore: Send + Sync {
 
     /// Remove at most `limit` retained events covered by the caller's safe
     /// revision. A true result schedules another bounded pass.
+    // verus-boundary 804a63969b2bcb7b847daa487c80d661de9f0f7c9449b546dca0f7284444ded2 Invokes dynamic store pruning with batch_end and prune_again.
     async fn prune_batch(&self, through: i64, limit: std::num::NonZeroUsize) -> StoreResult<bool> {
         if limit.get() >= PAGE {
             return self.prune(through).await;
@@ -90,7 +94,9 @@ pub trait EventStore: Send + Sync {
         let end = recovery_policy::storage_policy::batch_end(first.revision, through, limit.get())
             .ok_or("event store returned a prune boundary outside the requested range")?;
         let more = self.prune(end).await?;
-        Ok(more || end < through)
+        Ok(recovery_policy::storage_policy::prune_again(
+            more, end, through,
+        ))
     }
 }
 

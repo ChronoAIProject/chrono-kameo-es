@@ -1,6 +1,8 @@
 //! One bounded FIFO writer per stream owner.
-use crate::entity::{start_checkpoints, CheckpointPolicy, CheckpointProgress};
-use crate::recovery_policy::command_policy::{self, ConfirmedDelivery, DeliveryAction};
+use crate::entity::{start_checkpoints, CheckpointPolicy};
+use crate::recovery_policy::command_policy::{
+    self, CheckpointProgress, ConfirmedDelivery, DeliveryAction, Local,
+};
 use crate::{Aggregate, Journal, Record, StoreResult, Versioned};
 use std::num::NonZeroUsize;
 use tokio::sync::{mpsc, watch};
@@ -16,6 +18,7 @@ pub(crate) struct Writer {
 }
 
 impl Writer {
+    // verus-boundary 16d308ba3c047c1af98827cbb2a4f15f867e679efc9721fb4eae58d46f10a0b5 Coordinates broker and snapshot recovery using delivery_action, covered_history and after_confirmation.
     pub(crate) async fn open<A: Aggregate + Send + Sync + 'static>(
         journal: Journal,
         capacity: NonZeroUsize,
@@ -58,7 +61,11 @@ impl Writer {
                             &delivery,
                             journal.0.events.confirmed(r).await?,
                         ) else {
-                            if snapshot < r.revision && r.revision < current.revision {
+                            if crate::recovery_policy::refresh_history(
+                                r.revision,
+                                snapshot,
+                                current.revision,
+                            ) {
                                 // A concurrent checkpoint may now cover pruned history
                                 // that the snapshot loaded at startup did not cover.
                                 if let Some(newer) = journal.0.states.load().await? {
@@ -70,13 +77,10 @@ impl Writer {
                                 snapshot,
                                 current.revision,
                             );
+                            let after = crate::recovery_policy::confirmation_start(r.revision)
+                                .ok_or("invalid queued revision")?;
                             if covered
-                                && journal
-                                    .0
-                                    .events
-                                    .read(r.revision - 1, r.revision)
-                                    .await?
-                                    .is_empty()
+                                && journal.0.events.read(after, r.revision).await?.is_empty()
                                 && queue.advance_pruned_history(&delivery).await?
                             {
                                 return Ok(None);
@@ -115,8 +119,7 @@ impl Writer {
             };
             prune_through = revision;
             activity.send_modify(|progress| {
-                progress.revision = current.revision;
-                progress.confirmed = Some(prune_through);
+                command_policy::record_confirmation(progress, current.revision, prune_through);
             });
             pending = queue.receive().await?;
         }
@@ -141,6 +144,7 @@ impl Writer {
             },
         ))
     }
+    // verus-boundary 368a5318708a1dd85fc320bc83078b9927eb376996edfefe4efbb3aa2798d89d Reserves a Tokio channel permit and exposes writer or channel errors.
     pub(crate) fn reserve(&self) -> StoreResult<mpsc::Permit<'_, ()>> {
         if let Err(reason) = &*self.progress.borrow() {
             return Err(reason.clone().into());
@@ -150,6 +154,7 @@ impl Writer {
             mpsc::error::TrySendError::Closed(_) => "write-behind writer stopped",
         })?)
     }
+    // verus-boundary 376f03809ddeca68d5c586f1871e9fe16342ee9adefab7516db42cb961e80d1f Waits for Tokio progress notifications until flush_complete or a writer failure.
     pub(crate) async fn flush(&self, through: i64) -> StoreResult<()> {
         let mut reader = self.progress.clone();
         loop {
@@ -168,6 +173,7 @@ impl Writer {
     }
 }
 
+// verus-boundary fe57e99007b97760408957b42148141c6d4a527f098c75d6a56e90472db62822 Supplies delivery_for_ack to the broker and returns finish_ack only after its reply.
 async fn acknowledge(
     queue: &dyn WriteQueue,
     confirmed: ConfirmedDelivery<&Delivery>,
@@ -180,6 +186,7 @@ async fn acknowledge(
         .revision)
 }
 
+// verus-boundary 024fd74d65d8578b9fbdddb0281437573aa75c800da8bffb3bae044c564ad901 Performs journal I/O with capacity_cleanup_limit and binds the reply through confirm_delivery.
 async fn append<'a, A: Aggregate>(
     journal: &Journal,
     expected: i64,
@@ -188,7 +195,10 @@ async fn append<'a, A: Aggregate>(
     confirmed: i64,
 ) -> StoreResult<ConfirmedDelivery<&'a Delivery>> {
     let record = &delivery.record;
-    if command_policy::next_revision(expected) != Some(record.revision) {
+    if !matches!(
+        command_policy::delivery_action(expected, record.revision),
+        DeliveryAction::Append
+    ) {
         return Err("queued event revision gap".into());
     }
     let append = || journal.0.events.append(expected, &record.payload);
@@ -199,10 +209,12 @@ async fn append<'a, A: Aggregate>(
             };
             // Keep room for one new entry. The fixed endpoint cannot move
             // with new writes, and a lower configured cap can require several batches.
-            let Some(through) =
-                command_policy::capacity_cleanup_limit(expected, full.max_entries, confirmed)
-                    .filter(|_| policy.prune)
-            else {
+            let Some(through) = command_policy::capacity_cleanup_limit(
+                expected,
+                full.max_entries,
+                confirmed,
+                policy.prune,
+            ) else {
                 return Err(err);
             };
             let (checkpoint, mut more) = journal
@@ -213,7 +225,7 @@ async fn append<'a, A: Aggregate>(
             while more {
                 let page = journal.0.events.read(0, through).await?;
                 let Some(first) = page.first() else { break };
-                if first.revision <= previous_first {
+                if !command_policy::advances(previous_first, first.revision) {
                     return Err("capacity cleanup made no progress".into());
                 }
                 previous_first = first.revision;
@@ -229,6 +241,7 @@ async fn append<'a, A: Aggregate>(
         .ok_or_else(|| "write-behind stream has a competing writer".into())
 }
 
+// verus-boundary 5e4a771f9a5608156c04028acbecb5afa1b58f482b0b89757b2985f14b042a1d Drives the Tokio worker with after_confirmation and publishes record_confirmation to watchers.
 async fn run<A: Aggregate + Send + Sync>(
     journal: Journal,
     queue: Arc<dyn WriteQueue>,
@@ -260,8 +273,7 @@ async fn run<A: Aggregate + Send + Sync>(
         match result {
             Ok(next) => {
                 activity.send_modify(|progress| {
-                    progress.revision = next;
-                    progress.confirmed = Some(next);
+                    command_policy::record_confirmation(progress, next, next);
                 });
                 let _ = status.send_replace(Ok(next));
             }
@@ -273,32 +285,18 @@ async fn run<A: Aggregate + Send + Sync>(
     }
 }
 
-/// A failing user fold may already have mutated some state. Poison the instance
-/// in that case and require a fresh open before processing another command.
-pub(crate) struct Local<A> {
-    current: Option<Versioned<A>>,
-}
 impl<A: Aggregate> Local<A> {
-    pub(crate) fn new(current: Versioned<A>) -> Self {
-        Self {
-            current: Some(current),
-        }
-    }
-    fn current(&self) -> StoreResult<&Versioned<A>> {
-        self.current
-            .as_ref()
-            .ok_or_else(|| "local state requires reopening".into())
-    }
-    pub(crate) fn revision(&self) -> StoreResult<i64> {
-        Ok(self.current()?.revision)
-    }
+    // verus-boundary f0840b72622a061e7a0388946c26024e202e746e2661e8cc47811c1e5299b2c2 Invokes application decisions and folds around stage_local and asynchronous queue admission.
     pub(crate) async fn execute<E>(
         &mut self,
         writer: Option<&Writer>,
         decide: impl Fn(&A) -> Result<A::Event, E>,
     ) -> Result<i64, crate::CommandError<E>> {
         use crate::CommandError::{Rejected, Unavailable};
-        let current = self.current().map_err(Unavailable)?;
+        let current = self
+            .current
+            .as_ref()
+            .ok_or_else(|| Unavailable("local state requires reopening".into()))?;
         let revision = command_policy::next_revision(current.revision)
             .ok_or_else(|| Unavailable("stream exhausted".into()))?;
         let slot = match writer {
