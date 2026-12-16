@@ -175,7 +175,16 @@
           "kind": "test-execution",
           "to": "test:kameo-tests"
         }
-      ]
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": ".chrono-harness/ci/host_adapters.rs",
+            "operation": "verify.host"
+          }
+        ]
+      }
     },
     {
       "path": ".chrono-harness/installer/request.json",

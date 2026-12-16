@@ -63,6 +63,17 @@ pub fn deployed_tool_installer() -> (source: &'static str) {
     include_str!("../install-tools.sh")
 }
 
+pub fn deployed_fetch() -> (source: &'static str) {
+    include_str!("../installer/fetch.sh")
+}
+
+/// The selected installer sources this file before it can trust the distribution binary.
+pub fn fetch_digest_matches(digest: &String) -> (accepted: bool)
+    ensures accepted == (digest@ == "85a1ffdd09d1ee4bc069af0311ea6e4821f1993f27b92cc41ff9f0b3b6cec100"@),
+{
+    *digest == "85a1ffdd09d1ee4bc069af0311ea6e4821f1993f27b92cc41ff9f0b3b6cec100".to_string()
+}
+
 pub fn installer_digest_matches(digest: &String) -> (accepted: bool)
     ensures accepted == (digest@ == "b9fe500e4a89de0b824c63f6f48425fb753e50cdb8dadcf66ce4dc22461b6568"@),
 {
@@ -87,11 +98,9 @@ mod native {
 
     #[test]
     fn deployed_tool_installer_matches_the_selected_template() {
-        use sha2::{Digest, Sha256};
-        let digest = Sha256::digest(deployed_tool_installer().as_bytes())
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>();
+        let digest = roadmap_digest(deployed_tool_installer());
+        assert!(fetch_digest_matches(&roadmap_digest(deployed_fetch())));
+        assert!(!fetch_digest_matches(&digest));
         assert!(
             installer_digest_matches(&digest),
             "install-tools.sh differs from the selected template"
