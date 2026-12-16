@@ -14,8 +14,12 @@ const COUNT: usize = 3;
 fn assignments(request: &Request) -> [Option<&Request>; COUNT] {
     let key = match request {
         Request::MemoryDemo => None,
-        Request::Ship(id) | Request::Project(id) => Some(Sha256::digest(id.as_bytes())[0]),
-        Request::Reconcile => Some(0),
+        Request::Ship(id)
+        | Request::Project(id)
+        | Request::Submit(id)
+        | Request::Enqueue(id)
+        | Request::Get(id, _) => Some(Sha256::digest(id.as_bytes())[0]),
+        Request::Reconcile | Request::Consume | Request::ProjectNext => Some(0),
     };
     business_policy::assignments(key).map(|assigned| assigned.then_some(request))
 }

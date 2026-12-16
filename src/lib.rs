@@ -11,6 +11,7 @@ mod providers;
 pub use journal::{Aggregate, Journal, ReplayError, Versioned};
 pub use providers::providers;
 
+pub mod messaging;
 pub mod projection;
 pub mod queue;
 

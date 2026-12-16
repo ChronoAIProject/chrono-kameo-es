@@ -68,7 +68,29 @@ impl Journal {
         id: &str,
         select: impl FnOnce(&A) -> serde_json::Value,
     ) -> StoreResult<i64> {
+        self.project_at_least::<A>(target, id, 0, select).await
+    }
+
+    /// Project the latest recoverable state only if it covers the requested revision.
+    /// On error leave the notification unacknowledged. Zero allows an empty stream.
+    pub async fn project_at_least<A: Aggregate>(
+        &self,
+        target: &dyn projection::ProjectionStore,
+        id: &str,
+        min_revision: i64,
+        select: impl FnOnce(&A) -> serde_json::Value,
+    ) -> StoreResult<i64> {
+        if min_revision < 0 {
+            return Err("negative projection revision".into());
+        }
         let (current, _) = self.restore::<A>().await?;
+        if current.revision < min_revision {
+            return Err(format!(
+                "stream revision {} is behind requested revision {min_revision}",
+                current.revision
+            )
+            .into());
+        }
         if current.revision > 0 {
             target
                 .put(id, current.revision, select(&current.state))

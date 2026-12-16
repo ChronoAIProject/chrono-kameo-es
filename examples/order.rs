@@ -27,6 +27,8 @@ const ORDER_STREAMS: Range<&str> = "order/".."order0";
 mod acceptance;
 #[path = "support/business_policy.rs"]
 mod business_policy;
+#[path = "order/cqrs.rs"]
+mod cqrs;
 #[path = "order/instances.rs"]
 mod instances;
 #[path = "support/order.rs"]
@@ -39,12 +41,9 @@ use model::Order;
 struct OrderActor(Entity<Order>);
 struct Ship;
 impl Message<Ship> for OrderActor {
-    type Reply = Result<i64, String>;
+    type Reply = Result<i64, CommandError<&'static str>>;
     async fn handle(&mut self, _: Ship, _: &mut Context<Self, Self::Reply>) -> Self::Reply {
-        self.0.execute(Order::ship).await.map_err(|e| match e {
-            CommandError::Rejected(reason) => reason.to_owned(),
-            CommandError::Unavailable(err) => err.to_string(),
-        })
+        self.0.execute(Order::ship).await
     }
 }
 
@@ -128,9 +127,11 @@ async fn order_projection(db: &Database) -> StoreResult<MongoProjection> {
 }
 
 async fn project_order(journal: &Journal, target: &MongoProjection, id: &str) -> StoreResult<i64> {
-    journal
-        .project::<Order>(target, id, |order| json!({"shipped":order.shipped}))
-        .await
+    journal.project::<Order>(target, id, summary).await
+}
+
+fn summary(order: &Order) -> serde_json::Value {
+    json!({"shipped":order.shipped})
 }
 
 fn require_projected_revision(revision: i64) -> StoreResult<i64> {
@@ -187,6 +188,11 @@ enum Request {
     Ship(String),
     Project(String),
     Reconcile,
+    Submit(String),
+    Enqueue(String),
+    Consume,
+    ProjectNext,
+    Get(String, i64),
 }
 
 impl Request {
@@ -196,7 +202,13 @@ impl Request {
             [command, id] if command == "ship" => Ok(Self::Ship(id.clone())),
             [command, id] if command == "project" => Ok(Self::Project(id.clone())),
             [command] if command == "reconcile" => Ok(Self::Reconcile),
-            _ => Err("usage: order | order ship|project ORDER_ID | order reconcile".into()),
+            [command, id] if command == "submit" => Ok(Self::Submit(id.clone())),
+            [command, id] if command == "enqueue" => Ok(Self::Enqueue(id.clone())),
+            [command] if command == "consume" => Ok(Self::Consume),
+            [command] if command == "project-next" => Ok(Self::ProjectNext),
+            [command, id] if command == "get" => Ok(Self::Get(id.clone(), 0)),
+            [command, id, revision] if command == "get" => Ok(Self::Get(id.clone(), revision.parse()?)),
+            _ => Err("usage: order | order ship|project|submit|enqueue ID | order reconcile|consume|project-next | order get ID [MIN_REVISION]".into()),
         }
     }
 
@@ -215,6 +227,37 @@ impl Request {
             Self::Reconcile => {
                 let count = reconcile(&database().await?, &std::env::vars().collect()).await?;
                 println!("Reconciled {count} orders");
+            }
+            Self::Get(id, min) => cqrs::get(&database().await?, &id, min).await?,
+            Self::Enqueue(id) => {
+                let commands =
+                    cqrs::commands(&database().await?, &std::env::var("REDIS_URL")?).await?;
+                println!("Queued {}", commands.publish(&id).await?);
+            }
+            Self::Submit(id) => {
+                let db = database().await?;
+                let notices = cqrs::notices(&db, &std::env::var("REDIS_URL")?).await?;
+                let revision = cqrs::submit(&db, &notices, &id).await?;
+                println!("Committed revision {revision}");
+            }
+            Self::Consume => {
+                let db = database().await?;
+                let url = std::env::var("REDIS_URL")?;
+                let commands = cqrs::commands(&db, &url).await?;
+                let notices = cqrs::notices(&db, &url).await?;
+                match cqrs::consume(&db, &commands, &notices, cqrs::IDLE).await? {
+                    Some(revision) => println!("Committed revision {revision}"),
+                    None => println!("No command received"),
+                }
+            }
+            Self::ProjectNext => {
+                let db = database().await?;
+                let notices = cqrs::notices(&db, &std::env::var("REDIS_URL")?).await?;
+                let view = order_projection(&db).await?;
+                match cqrs::project_next(&db, &notices, &view, cqrs::IDLE).await? {
+                    Some(revision) => println!("Projected revision {revision}"),
+                    None => println!("No notice received"),
+                }
             }
         }
         Ok(())

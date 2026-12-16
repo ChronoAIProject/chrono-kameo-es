@@ -36,6 +36,19 @@
       ]
     },
     {
+      "id": "chrono-kameo-es/order-cqrs",
+      "title": "Ship orders and query their versioned summaries without a web framework",
+      "behavior": "Kameo applies synchronous and Redis Streams shipment requests to the same durable MongoDB journal. An independent consumer projects committed revisions and readers query only the summary collection.",
+      "acceptance": [
+        "Enqueue reports a Redis message ID. Committing an order returns its revision. Retrying the same shipment adds no second event.",
+        "Consumers can reclaim abandoned messages. A command is acknowledged after publishing the notice and a notice after projecting at least its revision. Reconciliation repairs missed notices.",
+        "A typed MongoDB lookup distinguishes missing, behind and ready in one read and propagates storage and document errors."
+      ],
+      "evidence": [
+        "https://github.com/ChronoAIProject/chrono-kameo-es/issues/85"
+      ]
+    },
+    {
       "id": "chrono-kameo-es/cluster-leaderboard",
       "title": "Aggregate durable results into a season leaderboard across three Kameo nodes",
       "behavior": "Cluster clients record immutable season/result contributions and query total points per player from a shared MongoDB projection.",
