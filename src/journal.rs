@@ -1,5 +1,6 @@
 use super::*;
 use crate::recovery_policy::command_policy::{self, Checkpoint, DurableSnapshot, PageStep};
+use crate::recovery_policy::storage_policy::{projection_action, valid_minimum, ProjectionAction};
 use serde::de::DeserializeOwned;
 use std::fmt;
 
@@ -63,18 +64,44 @@ impl Journal {
 
     /// Rebuild one query document from the newest snapshot and subsequent events.
     /// This also works after pruning when the document can be derived from aggregate state.
-    // verus-boundary 698ed367a2dd0523fd6c2591cadac6f132546e5f5b0a561e0e66140825b6890b Invokes the application selector and writes JSON to a dynamic projection target.
+    // verus-boundary 24358c9094e1180095a4d45a9deb74f62c0e779d2ece672a48fddf650c8b71ff Forwards the selector to the asynchronous projection API with no minimum revision.
     pub async fn project<A: Aggregate>(
         &self,
         target: &dyn projection::ProjectionStore,
         id: &str,
         select: impl FnOnce(&A) -> serde_json::Value,
     ) -> StoreResult<i64> {
+        self.project_at_least::<A>(target, id, 0, select).await
+    }
+
+    /// Project the latest recoverable state only if it covers the requested revision.
+    /// On error leave the notification unacknowledged. Zero allows an empty stream.
+    // verus-boundary 1e8acdbbb899a37c9bf1769ae52a3afbf9408ac423bf13b59721ef20630a32a1 Restores the stream and invokes the selector and projection store only for projection_action's Put outcome.
+    pub async fn project_at_least<A: Aggregate>(
+        &self,
+        target: &dyn projection::ProjectionStore,
+        id: &str,
+        min_revision: i64,
+        select: impl FnOnce(&A) -> serde_json::Value,
+    ) -> StoreResult<i64> {
+        if !valid_minimum(min_revision) {
+            return Err("negative projection revision".into());
+        }
         let (current, _) = self.restore::<A>().await?;
-        if command_policy::advances(0, current.revision) {
-            target
-                .put(id, current.revision, select(&current.state))
-                .await?;
+        match projection_action(current.revision, min_revision) {
+            ProjectionAction::Behind => {
+                return Err(format!(
+                    "stream revision {} is behind requested revision {min_revision}",
+                    current.revision
+                )
+                .into());
+            }
+            ProjectionAction::Empty => {}
+            ProjectionAction::Put => {
+                target
+                    .put(id, current.revision, select(&current.state))
+                    .await?;
+            }
         }
         Ok(current.revision)
     }

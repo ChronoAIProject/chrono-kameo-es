@@ -24,6 +24,12 @@ Cargo 和 Verus 编译同一份 Rust 业务实现。普通构建调用生产函�
 
 [命令和日志证明](../src/command_policy.rs) · [存储与队列证明](../src/storage_policy.rs) · [Kafka 恢复与载荷边界](../src/recovery_policy.rs) · [日志测试](../src/tests.rs) · [命令模式测试](../src/modes_tests.rs) · [队列测试](../src/queue/tests.rs)
 
+## 订单 CQRS
+
+订单进程通过 `parse_request` 区分命令与查询，`stream_key` 和 `order_stream` 构造消息键和日志流。订单重试由 `shipment_notice` 决定通知中的版本。[订单规则](../examples/support/business_policy.rs) · [实际消息处理](../examples/order/cqrs.rs)
+
+Redis 适配器把空闲时间、消费组错误和认领页交给 `claim_idle_ms`、`group_error`、`claim_step`。投影读端通过 `valid_minimum`、`projection_action` 和 `query_result` 验证最低版本、落后与可读状态。Verus 证明这些决策。Redis 的持久化、MongoDB 写入、进程退出和重投由 [消息流测试](../src/messaging.rs) 及 [订单合约](../examples/order/cqrs_tests.rs) 覆盖。后者在投影失败后重新认领消息，验证超前的通知保持待处理，并测量提交、投影和查询。
+
 ## 三节点业务示例
 
 | SPEC 验收 | 用户入口与 Verus 性质 | 服务、进程与验收证据 |

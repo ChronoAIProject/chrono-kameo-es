@@ -56,18 +56,21 @@ async fn send_order(entity: Entity<Order>, expect_duplicate: bool) -> StoreResul
     actor.wait_for_shutdown_result().await?;
     match (expect_duplicate, response) {
         (false, Ok(1)) => {}
-        (true, Err(SendError::HandlerError(reason))) if reason == "already shipped" => {}
+        (true, Err(SendError::HandlerError(CommandError::Rejected("already shipped")))) => {}
         (_, reply) => return Err(format!("unexpected Ship response {reply:?}").into()),
     }
     match retry {
-        Err(SendError::HandlerError(reason)) if reason == "already shipped" => {}
+        Err(SendError::HandlerError(CommandError::Rejected("already shipped"))) => {}
         reply => return Err(format!("unexpected repeated Ship response {reply:?}").into()),
     }
     flushed.map_err(|e| e.to_string())?;
     Ok(())
 }
 
-async fn batch(name: &str, operation: impl AsyncFn(usize) -> StoreResult<()>) -> StoreResult<()> {
+pub(super) async fn batch(
+    name: &str,
+    operation: impl AsyncFn(usize) -> StoreResult<()>,
+) -> StoreResult<()> {
     let started = Instant::now();
     let samples: Vec<StoreResult<_>> = stream::iter(0..ORDERS)
         .map(|index| {

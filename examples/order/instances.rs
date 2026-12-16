@@ -11,12 +11,11 @@ use std::{
 const COUNT: usize = 3;
 
 // A named order goes to one fixed slot. Reconciliation scans the entire database once.
-// verus-boundary 9ba931abdd98501149cfaf3c6b2ffb612f8af4a3e0badacd7c6ddc3eb9a2f6f5 SHA-256 supplies the digest byte to the verified three-slot dispatch.
+// verus-boundary 78c3abe1180701a95e400ad63f43fcb84ae2a60fa023ed0911df37715357a933 SHA-256 supplies the digest byte to the verified three-slot dispatch.
 fn assignments(request: &Request) -> [Option<&Request>; COUNT] {
-    let digest = match request {
-        Request::Ship(id) | Request::Project(id) => Sha256::digest(id.as_bytes())[0],
-        Request::MemoryDemo | Request::Reconcile => 0,
-    };
+    let digest = business_policy::order_id(request)
+        .map(|id| Sha256::digest(id.as_bytes())[0])
+        .unwrap_or(0);
     business_policy::assignments(request, digest)
 }
 

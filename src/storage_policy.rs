@@ -59,6 +59,86 @@ pub(crate) fn pending_matches<D: Eq>(pending: Option<&D>, requested: &D) -> bool
     }
 }
 
+/// Round up so a fractional millisecond cannot shorten the idle lease.
+/// The Redis adapter checks the signed wire range before issuing XAUTOCLAIM.
+#[cfg_attr(verus_keep_ghost, verus_spec(ms =>
+    ensures
+        (ms == 0) == (nanos == 0),
+        nanos <= ms as int * 1_000_000,
+        (ms as int - 1) * 1_000_000 < nanos,
+        (ms <= i64::MAX as u128) == (nanos <= i64::MAX as int * 1_000_000)
+))]
+pub(crate) fn claim_idle_ms(nanos: u128) -> u128 {
+    if nanos == 0 {
+        0
+    } else {
+        (nanos - 1) / 1_000_000 + 1
+    }
+}
+
+pub(crate) enum GroupError {
+    Missing,
+    AlreadyExists,
+    Other,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(kind =>
+    ensures
+        (kind is Missing) == (code.is_some() && code.unwrap()@ == "NOGROUP"@),
+        (kind is AlreadyExists) == (code.is_some() && code.unwrap()@ == "BUSYGROUP"@),
+        (kind is Other) == (code.is_none() ||
+            (code.unwrap()@ != "NOGROUP"@ && code.unwrap()@ != "BUSYGROUP"@))
+))]
+pub(crate) fn group_error(code: Option<&str>) -> GroupError {
+    let Some(code) = code else {
+        return GroupError::Other;
+    };
+    if code == "NOGROUP" {
+        GroupError::Missing
+    } else if code == "BUSYGROUP" {
+        GroupError::AlreadyExists
+    } else {
+        GroupError::Other
+    }
+}
+
+pub(crate) enum ClaimStep<'a, T> {
+    Lost,
+    Deliver(T),
+    Continue(&'a str),
+    ReadNew,
+}
+
+/// Only a clean, exhausted scan with no claimed entry permits XREADGROUP.
+#[cfg_attr(verus_keep_ghost, verus_spec(step =>
+    ensures
+        (step is Lost) == (deleted > 0 || invalid),
+        (step is Deliver) == (deleted == 0 && !invalid && claimed.is_some()),
+        (step is Continue) == (deleted == 0 && !invalid && claimed.is_none() && cursor@ != "0-0"@),
+        (step is ReadNew) == (deleted == 0 && !invalid && claimed.is_none() && cursor@ == "0-0"@),
+        match step {
+            ClaimStep::Deliver(entry) => claimed == Some(entry),
+            ClaimStep::Continue(next) => next == cursor,
+            ClaimStep::Lost | ClaimStep::ReadNew => true,
+        }
+))]
+pub(crate) fn claim_step<T>(
+    deleted: usize,
+    invalid: bool,
+    claimed: Option<T>,
+    cursor: &str,
+) -> ClaimStep<'_, T> {
+    if deleted > 0 || invalid {
+        ClaimStep::Lost
+    } else if let Some(entry) = claimed {
+        ClaimStep::Deliver(entry)
+    } else if cursor == "0-0" {
+        ClaimStep::ReadNew
+    } else {
+        ClaimStep::Continue(cursor)
+    }
+}
+
 /// Under atomic EVAL, XRANGE and XDEL act on the same key and compare the same receipt.
 #[cfg_attr(verus_keep_ghost, verus_spec(script =>
     ensures script.spec_bytes() ==
@@ -424,6 +504,73 @@ pub(crate) fn visible_revision(after: i64, through: i64, watermark: i64, revisio
 verus! {
     pub open spec fn stored_within_bound(stored: i64, predicate: Option<(&str, i64)>) -> bool {
         predicate.is_some() && predicate.unwrap().0@ == "$lte"@ && stored <= predicate.unwrap().1
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(valid => ensures valid == (minimum >= 0)))]
+pub(crate) fn valid_minimum(minimum: i64) -> bool {
+    minimum >= 0
+}
+
+pub(crate) enum ProjectionAction {
+    Behind,
+    Empty,
+    Put,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(action =>
+    ensures
+        (action is Behind) == (minimum < 0 || revision < minimum),
+        (action is Empty) == (minimum == 0 && revision == 0),
+        (action is Put) == (0 <= minimum <= revision && revision > 0)
+))]
+pub(crate) fn projection_action(revision: i64, minimum: i64) -> ProjectionAction {
+    if !valid_minimum(minimum) || revision < minimum {
+        ProjectionAction::Behind
+    } else if revision == 0 {
+        ProjectionAction::Empty
+    } else {
+        ProjectionAction::Put
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(matches => ensures matches == (stored@ == requested@)))]
+pub(crate) fn projection_id(stored: &str, requested: &str) -> bool {
+    stored == requested
+}
+
+/// A single read of a versioned projection.
+#[derive(Debug, PartialEq, Eq)]
+pub enum QueryResult<T> {
+    Missing,
+    Behind { revision: i64 },
+    Ready { revision: i64, value: T },
+}
+
+/// Decode even a stale row. Its decoding error takes precedence over lag.
+#[cfg_attr(verus_keep_ghost, verus_spec(answer =>
+    ensures match row {
+        None => answer == Ok::<QueryResult<T>, E>(QueryResult::Missing),
+        Some((_, Err(error))) => answer == Err::<QueryResult<T>, E>(error),
+        Some((revision, Ok(value))) => if revision < minimum {
+            answer == Ok::<QueryResult<T>, E>(QueryResult::Behind { revision })
+        } else {
+            answer == Ok::<QueryResult<T>, E>(QueryResult::Ready { revision, value })
+        },
+    }
+))]
+pub(crate) fn query_result<T, E>(
+    minimum: i64,
+    row: Option<(i64, Result<T, E>)>,
+) -> Result<QueryResult<T>, E> {
+    let Some((revision, decoded)) = row else {
+        return Ok(QueryResult::Missing);
+    };
+    let value = decoded?;
+    if revision < minimum {
+        Ok(QueryResult::Behind { revision })
+    } else {
+        Ok(QueryResult::Ready { revision, value })
     }
 }
 

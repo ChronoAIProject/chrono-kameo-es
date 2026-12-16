@@ -27,6 +27,8 @@ const ORDER_STREAMS: Range<&str> = "order/".."order0";
 mod acceptance;
 #[path = "support/business_policy.rs"]
 mod business_policy;
+#[path = "order/cqrs.rs"]
+mod cqrs;
 use business_policy::{require_projected_revision, write_mode, Request, WriteMode};
 #[path = "order/instances.rs"]
 mod instances;
@@ -40,13 +42,10 @@ use model::Order;
 struct OrderActor(Entity<Order>);
 struct Ship;
 impl Message<Ship> for OrderActor {
-    type Reply = Result<i64, String>;
-    // verus-boundary 4b4601852b11a3843e144af7c6a117af85b82711b6f2ddda63a0b7457a896cfb Kameo mailbox awaits Entity::execute with the verified Order::ship decision.
+    type Reply = Result<i64, CommandError<&'static str>>;
+    // verus-boundary 1666f85cbef428465a5569f620db1df00a636c34f02af704b6a95956edd3ccc1 Forward the typed Kameo command result so retries can distinguish rejection from transport failure.
     async fn handle(&mut self, _: Ship, _: &mut Context<Self, Self::Reply>) -> Self::Reply {
-        self.0.execute(Order::ship).await.map_err(|e| match e {
-            CommandError::Rejected(reason) => reason.to_owned(),
-            CommandError::Unavailable(err) => err.to_string(),
-        })
+        self.0.execute(Order::ship).await
     }
 }
 
@@ -68,13 +67,13 @@ async fn database() -> StoreResult<Database> {
         .ok_or("include a database in MONGODB_URI")?)
 }
 
-// verus-boundary 32af3e7e8c8dd07d72dff999333992233c4a90d6fcdda0699cd1eb4fec887c41 Resolve provider settings against the MongoDB order stream.
+// verus-boundary c683c6bd69c97ec3ee4b0b56017ace863cc23eaf8d40c7ff342e29193e321fca Resolve provider settings against the MongoDB order stream.
 fn order_journal(
     db: &Database,
     id: &str,
     settings: &HashMap<String, String>,
 ) -> StoreResult<Journal> {
-    let stream = format!("{}{id}", ORDER_STREAMS.start);
+    let stream = business_policy::order_stream(id);
     Ok(Journal(providers(db, &stream, settings)?))
 }
 
@@ -88,7 +87,7 @@ async fn ship(id: &str, settings: &HashMap<String, String>) -> StoreResult<()> {
     ship_order(entity).await
 }
 
-// verus-boundary a72a0640f1cf272f98430a1c30385d893a9abe426d36a4f65f013abeb4479355 Construct the asynchronous provider queue and attach it to the journal.
+// verus-boundary 3475e71a5be8c22de3dd8f37e00856ca0e3e0c97c3e0b85f32f509b250a36147 Construct the asynchronous provider queue and attach it to the journal.
 async fn write_behind_order(
     db: &Database,
     id: &str,
@@ -96,7 +95,7 @@ async fn write_behind_order(
 ) -> StoreResult<Entity<Order>> {
     let journal = order_journal(db, id, settings)?;
     let capacity = NonZeroUsize::new(128).unwrap();
-    let stream = format!("{}/{}{id}", db.name(), ORDER_STREAMS.start);
+    let stream = format!("{}/{}", db.name(), business_policy::order_stream(id));
     let queue = queue::provider(&stream, capacity, settings).await?;
     Entity::write_behind_with_queue(journal, capacity, false, queue).await
 }
@@ -133,11 +132,14 @@ async fn order_projection(db: &Database) -> StoreResult<MongoProjection> {
     Ok(target)
 }
 
-// verus-boundary cbbe714a149845aacf76e274a214a390bcdf7a572c8d32fda214258d3ddf3bae Serialize the order state to JSON and await the projection write.
+// verus-boundary bb07bac630d82839ac19ae510e80e7fcffe79ac09df5f231ad5764ecb2f70527 Serialize the order state to JSON and await the projection write.
 async fn project_order(journal: &Journal, target: &MongoProjection, id: &str) -> StoreResult<i64> {
-    journal
-        .project::<Order>(target, id, |order| json!({"shipped":order.shipped}))
-        .await
+    journal.project::<Order>(target, id, summary).await
+}
+
+// verus-boundary 3d3623141bd48ef362e89b9709fcc826c6d819751f09973e0d020d0142225e3f Encode the shipped field as the order summary JSON document.
+fn summary(order: &Order) -> serde_json::Value {
+    json!({"shipped":order.shipped})
 }
 
 // verus-boundary d82a988732fbcd27be5a6b57b5ae0a008ffe4c13050d46d63137928beca85cd7 Stream MongoDB bindings and replay each provider, counting via count_projection.
@@ -183,7 +185,7 @@ async fn reconcile(db: &Database, settings: &HashMap<String, String>) -> StoreRe
 }
 
 impl Request {
-    // verus-boundary 477a75c533ed7110086b8b29f794a6724c4ea6add2c19c959f73134ea5a67311 Dispatch a parsed request to the actor or projection clients and print the reply.
+    // verus-boundary 104a089b67b4aafee6289942c4bae57b90a6e04273983322c86156db076b599d Dispatch a parsed request to the actor or projection clients and print the reply.
     async fn execute(self) -> StoreResult<()> {
         match self {
             Self::MemoryDemo => ship_order(Entity::memory()).await?,
@@ -200,18 +202,52 @@ impl Request {
                 let count = reconcile(&database().await?, &std::env::vars().collect()).await?;
                 println!("Reconciled {count} orders");
             }
+            Self::Get(id, min) => cqrs::get(&database().await?, &id, min).await?,
+            Self::Enqueue(id) => {
+                let commands =
+                    cqrs::commands(&database().await?, &std::env::var("REDIS_URL")?).await?;
+                println!("Queued {}", commands.publish(&id).await?);
+            }
+            Self::Submit(id) => {
+                let db = database().await?;
+                let notices = cqrs::notices(&db, &std::env::var("REDIS_URL")?).await?;
+                let revision = cqrs::submit(&db, &notices, &id).await?;
+                println!("Committed revision {revision}");
+            }
+            Self::Consume => {
+                let db = database().await?;
+                let url = std::env::var("REDIS_URL")?;
+                let commands = cqrs::commands(&db, &url).await?;
+                let notices = cqrs::notices(&db, &url).await?;
+                match cqrs::consume(&db, &commands, &notices, cqrs::IDLE).await? {
+                    Some(revision) => println!("Committed revision {revision}"),
+                    None => println!("No command received"),
+                }
+            }
+            Self::ProjectNext => {
+                let db = database().await?;
+                let notices = cqrs::notices(&db, &std::env::var("REDIS_URL")?).await?;
+                let view = order_projection(&db).await?;
+                match cqrs::project_next(&db, &notices, &view, cqrs::IDLE).await? {
+                    Some(revision) => println!("Projected revision {revision}"),
+                    None => println!("No notice received"),
+                }
+            }
         }
         Ok(())
     }
 }
 
-// verus-boundary ff9d90ddc29d29e8788a4c32aac3d922e4e237eebc05b0b687acac9831f217f6 Dispatch OS arguments to the worker pipe or the verified request parser.
+// verus-boundary 680d6cd34880c6f641a6f3a6944cdaeb781e9474681d54bd3f84cbc67390c4c7 Dispatch OS arguments to the worker pipe or the verified request parser.
 fn main() -> StoreResult<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args == ["--instance"] {
         instances::serve()
     } else {
-        instances::run(business_policy::parse_request(&args)?)
+        let minimum = business_policy::minimum_argument(&args)
+            .map(str::parse::<i64>)
+            .transpose()?;
+        instances::run(business_policy::parse_request(&args, minimum)?)
     }
 }
 

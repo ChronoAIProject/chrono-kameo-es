@@ -1,10 +1,13 @@
 //! Versioned, replaceable query documents. Applications supply fields and indexes.
+pub use crate::recovery_policy::storage_policy::QueryResult;
+use crate::recovery_policy::{command_policy, storage_policy};
 use crate::StoreResult;
 use async_trait::async_trait;
 use mongodb::{
     bson::{self, doc, Document},
     Collection,
 };
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 #[async_trait]
@@ -14,6 +17,47 @@ pub trait ProjectionStore: Send + Sync {
 }
 
 pub struct MongoProjection(pub Collection<Document>);
+
+impl MongoProjection {
+    /// Read once by ID. A minimum of zero accepts any positive stored revision.
+    /// Only application fields are decoded into `T`. Invalid documents return
+    /// an error even when their revision is below the requested minimum.
+    // verus-boundary 304433cc027d634634b1688e215fd688794aba3dfdf703f624a6702389922421 Reads a MongoDB document by ID after valid_minimum accepts the requested revision.
+    pub async fn get<T: DeserializeOwned>(
+        &self,
+        id: &str,
+        min_revision: i64,
+    ) -> StoreResult<QueryResult<T>> {
+        if !storage_policy::valid_minimum(min_revision) {
+            return Err("minimum projection revision cannot be negative".into());
+        }
+        let row = self.0.find_one(doc! {"_id": id}).await?;
+        decode_query(id, min_revision, row)
+    }
+}
+
+// verus-boundary 5e12b49d7f809e89628fa8f6bf6d7d6a2aaafa12112ec896cd3086f5b9219f3f Extracts BSON metadata, checks projection_id and advances, and passes the Serde outcome to query_result.
+fn decode_query<T: DeserializeOwned>(
+    id: &str,
+    min_revision: i64,
+    row: Option<Document>,
+) -> StoreResult<QueryResult<T>> {
+    let decoded = if let Some(mut row) = row {
+        if !storage_policy::projection_id(row.get_str("_id")?, id) {
+            return Err("projection ID does not match the requested ID".into());
+        }
+        let revision = row.get_i64("revision")?;
+        if !command_policy::advances(0, revision) {
+            return Err("stored projection revision must be positive".into());
+        }
+        row.remove("_id");
+        row.remove("revision");
+        Some((revision, bson::deserialize_from_document(row)))
+    } else {
+        None
+    };
+    Ok(storage_policy::query_result(min_revision, decoded)?)
+}
 
 #[async_trait]
 impl ProjectionStore for MongoProjection {
@@ -117,6 +161,54 @@ pub mod elastic {
                     Err(format!("Elasticsearch projection update returned HTTP {status}").into())
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Debug, PartialEq, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Summary {
+        shipped: bool,
+    }
+
+    #[test]
+    fn query_distinguishes_missing_behind_and_ready() -> StoreResult<()> {
+        let row = doc! {"_id": "order", "revision": 3_i64, "shipped": true};
+        assert_eq!(
+            decode_query::<Summary>("order", 0, None)?,
+            QueryResult::Missing
+        );
+        assert_eq!(
+            decode_query::<Summary>("order", 4, Some(row.clone()))?,
+            QueryResult::Behind { revision: 3 }
+        );
+        for minimum in [0, 2, 3] {
+            assert_eq!(
+                decode_query("order", minimum, Some(row.clone()))?,
+                QueryResult::Ready {
+                    revision: 3,
+                    value: Summary { shipped: true },
+                }
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_documents_are_errors_even_when_behind() {
+        for row in [
+            doc! {"_id": "other", "revision": 1_i64, "shipped": true},
+            doc! {"_id": "order", "shipped": true},
+            doc! {"_id": "order", "revision": "1", "shipped": true},
+            doc! {"_id": "order", "revision": -1_i64, "shipped": true},
+            doc! {"_id": "order", "revision": 0_i64, "shipped": true},
+            doc! {"_id": "order", "revision": 1_i64, "shipped": "yes"},
+        ] {
+            assert!(decode_query::<Summary>("order", 2, Some(row)).is_err());
         }
     }
 }

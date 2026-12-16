@@ -11,27 +11,85 @@ pub(crate) enum Request {
     Ship(String),
     Project(String),
     Reconcile,
+    Submit(String),
+    Enqueue(String),
+    Consume,
+    ProjectNext,
+    Get(String, i64),
 }
+
+#[cfg_attr(verus_keep_ghost, verus_spec(arg =>
+    ensures arg.is_some() == (args.len() == 3 && args[0]@ == "get"@),
+            arg.is_some() ==> arg.unwrap()@ == args[2]@
+))]
+pub(crate) fn minimum_argument(args: &[String]) -> Option<&str> {
+    match args {
+        [command, _, revision] if command.as_str() == "get" => Some(revision.as_str()),
+        _ => None,
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub(crate) const USAGE: &str = "usage: order | order ship|project|submit|enqueue ID | order reconcile|consume|project-next | order get ID [MIN_REVISION]";
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
     ensures
-        result.is_ok() == (args.len() == 0 || (args.len() == 1 && args[0]@ == "reconcile"@)
-            || (args.len() == 2 && (args[0]@ == "ship"@ || args[0]@ == "project"@))),
+        result.is_ok() == (args.len() == 0 ||
+            (args.len() == 1 && (args[0]@ == "reconcile"@ || args[0]@ == "consume"@ ||
+                args[0]@ == "project-next"@)) ||
+            (args.len() == 2 && (args[0]@ == "ship"@ || args[0]@ == "project"@ ||
+                args[0]@ == "submit"@ || args[0]@ == "enqueue"@ || args[0]@ == "get"@)) ||
+            (args.len() == 3 && args[0]@ == "get"@ && minimum.is_some())),
         match result {
             Ok(Request::MemoryDemo) => args.len() == 0,
             Ok(Request::Reconcile) => args.len() == 1 && args[0]@ == "reconcile"@,
+            Ok(Request::Consume) => args.len() == 1 && args[0]@ == "consume"@,
+            Ok(Request::ProjectNext) => args.len() == 1 && args[0]@ == "project-next"@,
             Ok(Request::Ship(id)) => args.len() == 2 && args[0]@ == "ship"@ && id@ == args[1]@,
             Ok(Request::Project(id)) => args.len() == 2 && args[0]@ == "project"@ && id@ == args[1]@,
-            Err(message) => message@ == "usage: order | order ship|project ORDER_ID | order reconcile"@,
+            Ok(Request::Submit(id)) => args.len() == 2 && args[0]@ == "submit"@ && id@ == args[1]@,
+            Ok(Request::Enqueue(id)) => args.len() == 2 && args[0]@ == "enqueue"@ && id@ == args[1]@,
+            Ok(Request::Get(id, rev)) => args[0]@ == "get"@ && id@ == args[1]@ &&
+                ((args.len() == 2 && rev == 0) || (args.len() == 3 && minimum == Some(rev))),
+            Err(message) => message@ == USAGE@,
         }
 ))]
-pub(crate) fn parse_request(args: &[String]) -> Result<Request, &'static str> {
+pub(crate) fn parse_request(
+    args: &[String],
+    minimum: Option<i64>,
+) -> Result<Request, &'static str> {
     match args {
         [] => Ok(Request::MemoryDemo),
         [command, id] if command.as_str() == "ship" => Ok(Request::Ship(id.clone())),
         [command, id] if command.as_str() == "project" => Ok(Request::Project(id.clone())),
         [command] if command.as_str() == "reconcile" => Ok(Request::Reconcile),
-        _ => Err("usage: order | order ship|project ORDER_ID | order reconcile"),
+        [command, id] if command.as_str() == "submit" => Ok(Request::Submit(id.clone())),
+        [command, id] if command.as_str() == "enqueue" => Ok(Request::Enqueue(id.clone())),
+        [command] if command.as_str() == "consume" => Ok(Request::Consume),
+        [command] if command.as_str() == "project-next" => Ok(Request::ProjectNext),
+        [command, id] if command.as_str() == "get" => Ok(Request::Get(id.clone(), 0)),
+        [command, id, _] if command.as_str() == "get" => {
+            Ok(Request::Get(id.clone(), minimum.ok_or(USAGE)?))
+        }
+        _ => Err(USAGE),
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(key =>
+    ensures match request {
+        Request::Ship(id) | Request::Project(id) | Request::Submit(id) |
+        Request::Enqueue(id) | Request::Get(id, _) => key.is_some() && key.unwrap()@ == id@,
+        Request::MemoryDemo | Request::Reconcile | Request::Consume | Request::ProjectNext => key.is_none(),
+    }
+))]
+pub(crate) fn order_id(request: &Request) -> Option<&str> {
+    match request {
+        Request::Ship(id)
+        | Request::Project(id)
+        | Request::Submit(id)
+        | Request::Enqueue(id)
+        | Request::Get(id, _) => Some(id.as_str()),
+        Request::MemoryDemo | Request::Reconcile | Request::Consume | Request::ProjectNext => None,
     }
 }
 
@@ -39,20 +97,86 @@ pub(crate) fn parse_request(args: &[String]) -> Result<Request, &'static str> {
     ensures forall|i: int| 0 <= i < 3 ==> #[trigger] jobs[i] == (
         if match request {
             Request::MemoryDemo => true,
-            Request::Reconcile => i == 0,
-            Request::Ship(_) | Request::Project(_) => i == digest as int % 3,
+            Request::Reconcile | Request::Consume | Request::ProjectNext => i == 0,
+            Request::Ship(_) | Request::Project(_) | Request::Submit(_) |
+            Request::Enqueue(_) | Request::Get(_, _) => i == digest as int % 3,
         } { Some(request) } else { None }
     )
 ))]
 pub(crate) fn assignments(request: &Request, digest: u8) -> [Option<&Request>; 3] {
     let slot = match request {
         Request::MemoryDemo => return [Some(request); 3],
-        Request::Reconcile => 0,
-        Request::Ship(_) | Request::Project(_) => digest % 3,
+        Request::Reconcile | Request::Consume | Request::ProjectNext => 0,
+        Request::Ship(_)
+        | Request::Project(_)
+        | Request::Submit(_)
+        | Request::Enqueue(_)
+        | Request::Get(_, _) => digest % 3,
     };
     let mut jobs = [None; 3];
     jobs[slot as usize] = Some(request);
     jobs
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(key =>
+    ensures key@ == "chrono:orders:v1:"@ + database@ + ":"@ + kind@
+))]
+pub(crate) fn stream_key(database: &str, kind: &str) -> String {
+    #[cfg(verus_keep_ghost)]
+    proof! { reveal_strlit(":"); }
+    let mut key = "chrono:orders:v1:".to_owned();
+    key.push_str(database);
+    key.push(':');
+    key.push_str(kind);
+    key
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(stream =>
+    ensures stream@ == "order/"@ + id@
+))]
+pub(crate) fn order_stream(id: &str) -> String {
+    let mut stream = "order/".to_owned();
+    stream.push_str(id);
+    stream
+}
+
+#[cfg_attr(not(verus_keep_ghost), derive(serde::Serialize, serde::Deserialize))]
+pub(crate) struct Notice {
+    pub(crate) id: String,
+    pub(crate) revision: i64,
+}
+
+pub(crate) enum Shipment {
+    Committed(i64),
+    Restored { shipped: bool, revision: i64 },
+}
+
+// A rejected retry needs the journal's confirmation before publishing another notice.
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    ensures
+        result.is_ok() ==> result.unwrap().id@ == id@,
+        match shipment {
+            Shipment::Committed(rev) => result.is_ok() && result.unwrap().revision == rev,
+            Shipment::Restored { shipped, revision } => {
+                &&& result.is_ok() == shipped
+                &&& shipped ==> result.unwrap().revision == revision
+                &&& !shipped ==> result == Result::<Notice, _>::Err("shipment not confirmed")
+            }
+        }
+))]
+pub(crate) fn shipment_notice(id: &str, shipment: Shipment) -> Result<Notice, &'static str> {
+    let revision = match shipment {
+        Shipment::Committed(revision)
+        | Shipment::Restored {
+            shipped: true,
+            revision,
+        } => revision,
+        Shipment::Restored { shipped: false, .. } => return Err("shipment not confirmed"),
+    };
+    Ok(Notice {
+        id: id.to_owned(),
+        revision,
+    })
 }
 
 pub(crate) enum WriteMode {

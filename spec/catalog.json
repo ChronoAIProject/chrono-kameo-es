@@ -36,6 +36,19 @@
       ]
     },
     {
+      "id": "chrono-kameo-es/order-cqrs",
+      "title": "Ship orders and query their versioned summaries without a web framework",
+      "behavior": "Kameo applies synchronous and Redis Streams shipment requests to the same durable MongoDB journal. An independent consumer projects committed revisions and readers query only the summary collection.",
+      "acceptance": [
+        "Enqueue reports a Redis message ID. Committing an order returns its revision. Retrying the same shipment adds no second event.",
+        "Consumers can reclaim abandoned messages. A command is acknowledged after publishing the notice and a notice after projecting at least its revision. Reconciliation repairs missed notices.",
+        "A typed MongoDB lookup distinguishes missing, behind and ready in one read and propagates storage and document errors."
+      ],
+      "evidence": [
+        "https://github.com/ChronoAIProject/chrono-kameo-es/issues/85"
+      ]
+    },
+    {
       "id": "chrono-kameo-es/cluster-leaderboard",
       "title": "Aggregate durable results into a season leaderboard across three Kameo nodes",
       "behavior": "Cluster clients record immutable season/result contributions and query total points per player from a shared MongoDB projection.",
@@ -130,11 +143,13 @@
         "acceptance::order_load_growth_and_restart"
       ],
       "load": [
-        "acceptance::order_load_growth_and_restart"
+        "acceptance::order_load_growth_and_restart",
+        "cqrs::tests::cqrs_measures_commits_projections_and_queries"
       ],
       "recovery": [
         "tests::reconcile_restarts_and_rebuilds_committed_orders",
-        "acceptance::order_load_growth_and_restart"
+        "acceptance::order_load_growth_and_restart",
+        "cqrs::tests::cqrs_replays_abandoned_commands_and_failed_projections"
       ]
     },
     "order_cluster": {
@@ -167,6 +182,7 @@
   "rust_sources": {
     "external_adapters": [
       "examples/order.rs",
+      "examples/order/cqrs.rs",
       "examples/order/instances.rs",
       "examples/order_cluster.rs",
       "examples/order_cluster/bench_worker.rs",
@@ -185,6 +201,7 @@
       "src/entity.rs",
       "src/journal.rs",
       "src/lib.rs",
+      "src/messaging.rs",
       "src/mongo.rs",
       "src/projection.rs",
       "src/providers.rs",
@@ -197,6 +214,7 @@
     "tests": [
       ".chrono-harness/ci/host_adapters.rs",
       "examples/order/acceptance.rs",
+      "examples/order/cqrs_tests.rs",
       "examples/order_cluster/regressions.rs",
       "examples/order_cluster/regressions/mongo_link.rs",
       "src/modes_tests.rs",
