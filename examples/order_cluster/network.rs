@@ -21,6 +21,7 @@ struct Behaviour {
 
 /// Start the Swarm and return after the listener and configured seeds are ready.
 /// The caller owns the task and must abort and await it at shutdown.
+// verus-boundary 2d30b5e396065c88a0623573bb65f8b0177591ff126d772a54719f76cf68f8c8 Drive libp2p listener and seed events under Tokio after admit_seed validation.
 pub async fn start(
     listen: Multiaddr,
     seeds: Vec<Multiaddr>,
@@ -50,9 +51,14 @@ pub async fn start(
         let Some(Protocol::P2p(peer)) = address.pop() else {
             return Err("seed address must end in /p2p/<peer-id>".into());
         };
-        if address.is_empty() || peer == peer_id || !pending.insert(peer) {
+        if !super::board_policy::admit_seed(
+            !address.is_empty(),
+            peer == peer_id,
+            pending.contains(&peer),
+        ) {
             return Err("seed must identify a distinct peer at a listen address".into());
         }
+        pending.insert(peer);
         swarm.add_peer_address(peer, address.clone());
         swarm.dial(address.with(Protocol::P2p(peer)))?;
     }
@@ -106,6 +112,7 @@ pub async fn start(
     Ok((peer_id, listen_addr, task))
 }
 
+// verus-boundary 7d19b48b0606d996c0c32181b02659622ace1bf23198d5e8b1c7ff72ab3967ca Feed libp2p identify events to the swarm address book.
 fn learn_addresses(swarm: &mut Swarm<Behaviour>, event: &SwarmEvent<BehaviourEvent>) {
     if let SwarmEvent::Behaviour(BehaviourEvent::Identify(identify::Event::Received {
         peer_id,

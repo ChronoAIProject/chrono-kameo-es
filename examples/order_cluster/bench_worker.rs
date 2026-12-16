@@ -1,7 +1,7 @@
 //! Execute one node's share of a benchmark phase using the ordinary application paths.
 use super::{
     leaderboard,
-    live_policy::{self, MAX_CLIENTS, MAX_OPERATIONS},
+    live_policy::{self, checked_range, MAX_CLIENTS},
     route_score, valid_name, Members, Score,
 };
 use chrono_kameo_es::StoreResult;
@@ -16,6 +16,7 @@ enum Phase {
 }
 
 impl Phase {
+    // verus-boundary f554101a685458e1b989264293f00093c2c64223e0134fdc82f3963955408b94 Decode phase arguments and expected ranking JSON from the worker protocol.
     fn parse(name: &str, expected: &str) -> StoreResult<Self> {
         match name {
             "ingest" if expected == "[]" => Ok(Self::Ingest),
@@ -33,6 +34,7 @@ impl Phase {
         }
     }
 
+    // verus-boundary 77d9f35b9467bbacbb87c85c40ade8996a5d476e179267378abc56afc773bf11 Time score or top RPCs against the verified fixture and serialized ranking.
     async fn sample(
         &self,
         database: &Database,
@@ -54,15 +56,13 @@ impl Phase {
                 elapsed
             }
             Self::Ingest | Self::Duplicate => {
-                let (result_index, expected) = match self {
-                    Self::Ingest => (index, "recorded"),
-                    _ => (0, "duplicate"),
-                };
+                let sample = live_policy::fixture(index, matches!(self, Self::Duplicate));
+                let expected = sample.expected;
                 let score = Score {
                     season: season.to_owned(),
-                    result: format!("r{result_index}"),
-                    player: format!("p{:02}", result_index % 32),
-                    points: 1 + (result_index % 7) as i32,
+                    result: format!("r{}", sample.result),
+                    player: live_policy::player_name(sample.player),
+                    points: sample.points,
                 };
                 let start = Instant::now();
                 let actual = route_score(&score, members).await?;
@@ -81,14 +81,9 @@ impl Phase {
     }
 }
 
-fn checked_range(start: usize, count: usize) -> StoreResult<Range<usize>> {
-    let end = live_policy::range_end(start, count)
-        .ok_or_else(|| format!("empty range or end exceeds {MAX_OPERATIONS}"))?;
-    Ok(start..end)
-}
-
 // Admit at most one request per client slot. After the first failure, stop
 // issuing requests and wait for any already dispatched work to finish.
+// verus-boundary 9036bf913d1f809bed45947af01c2bb7ccf4f76a453fa62569b4279546614c46 Bound concurrent futures, drain after failure and retain the error via remember_failure.
 async fn collect_samples<F, Fut>(
     range: Range<usize>,
     clients: usize,
@@ -113,7 +108,7 @@ where
             Ok(nanos) => samples.push(nanos),
             Err(error) => {
                 stopped.set(true);
-                first_error.get_or_insert(error);
+                live_policy::remember_failure(&mut first_error, error);
             }
         }
     }
@@ -123,6 +118,7 @@ where
     }
 }
 
+// verus-boundary edb5fa65d134ce467b75414a7c6c4271bff6aecb40714f8ba64b5fdaba26e887 Decode the benchmark command and serialize completed nanosecond samples.
 pub(super) async fn run(database: &Database, members: &Members, args: &[&str]) -> StoreResult<()> {
     let [name, season, start, count, clients, expected] = args else {
         return Err("usage: bench-phase PHASE SEASON START COUNT CLIENTS EXPECTED_JSON".into());
@@ -143,6 +139,7 @@ pub(super) async fn run(database: &Database, members: &Members, args: &[&str]) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use live_policy::MAX_OPERATIONS;
 
     #[tokio::test]
     async fn bounded_requests_overlap_and_in_flight_work_drains_on_error() {

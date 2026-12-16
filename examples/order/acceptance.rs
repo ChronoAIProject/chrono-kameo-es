@@ -8,7 +8,7 @@ use std::time::Instant;
 const ORDERS: usize = 64;
 const CLIENTS: usize = 8;
 
-#[derive(Debug, PartialEq, Serialize)]
+#[derive(Debug, PartialEq, serde::Serialize)]
 struct Size {
     documents: i64,
     bson_bytes: i64,

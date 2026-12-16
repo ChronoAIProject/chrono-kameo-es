@@ -3,33 +3,34 @@
 use vstd::prelude::*;
 
 macro_rules! watchlist_script {
-    ($($step:ident => $lua:literal),+ $(,)?) => {
-        #[cfg_attr(verus_keep_ghost, verus_verify)]
-        pub(crate) fn edit_script() -> &'static str {
-            concat!($($lua, "\n",)+)
-        }
-
-        #[cfg(verus_keep_ghost)]
-        verus! {
-            spec fn execute(initial: List, member: Member, pin: bool, now: int) -> List {
-                let state = initial;
-                $(let state = $step(state, member, pin, now);)+
-                state
-            }
-        }
+    ($mode:ident $($arg:ident)*) => {
+        watchlist_script!(@$mode $($arg)*;
+            remove => "redis.call('LREM', KEYS[1], 1, ARGV[1])",
+            prepend => "if ARGV[2] == 'pin' then redis.call('LPUSH', KEYS[1], ARGV[1]) end",
+            trim => "if ARGV[2] == 'pin' then redis.call('LTRIM', KEYS[1], 0, 4) end",
+            expire => "if ARGV[2] == 'pin' then redis.call('EXPIRE', KEYS[1], 86400) end",
+            reply => "return redis.call('LRANGE', KEYS[1], 0, -1)",
+        )
     };
+    (@lua; $($step:ident => $lua:literal),+ $(,)?) => {
+        concat!($($lua, "\n",)+)
+    };
+    (@execute $initial:ident $member:ident $pin:ident $now:ident; $($step:ident => $lua:literal),+ $(,)?) => {{
+        let state = $initial;
+        $(let state = $step(state, $member, $pin, $now);)+
+        state
+    }};
 }
 
-watchlist_script!(
-    remove => "redis.call('LREM', KEYS[1], 1, ARGV[1])",
-    prepend => "if ARGV[2] == 'pin' then redis.call('LPUSH', KEYS[1], ARGV[1]) end",
-    trim => "if ARGV[2] == 'pin' then redis.call('LTRIM', KEYS[1], 0, 4) end",
-    expire => "if ARGV[2] == 'pin' then redis.call('EXPIRE', KEYS[1], 86400) end",
-    reply => "return redis.call('LRANGE', KEYS[1], 0, -1)",
-);
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub(crate) const EDIT_SCRIPT: &str = watchlist_script!(lua);
 
 #[cfg(verus_keep_ghost)]
 verus! {
+    spec fn execute(initial: List, member: Member, pin: bool, now: int) -> List {
+        watchlist_script!(execute initial member pin now)
+    }
+
     type Member = Seq<u8>;
     struct List {
         rows: Seq<Member>,
@@ -96,7 +97,7 @@ verus! {
         if pin {
             let out = execute(old, m, true, now).rows;
             let n = if rest.len() > 4 { 4 } else { rest.len() as int };
-            assert(out =~= seq![m] + rest.take(n));
+            assert(out == seq![m] + rest.take(n));
             assert forall|i:int,j:int| 0 <= i < out.len() && 0 <= j < out.len() && i != j
                 implies out[i] != out[j] by {
                 if i == 0 { assert(rest[j-1] != m); }

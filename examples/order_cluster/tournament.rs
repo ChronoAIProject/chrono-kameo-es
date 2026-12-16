@@ -17,18 +17,14 @@ use std::num::NonZeroUsize;
 
 const SETTINGS: &str = "tournamentBoards";
 
+// verus-boundary dd09850da53785c83c203efbc467ca2ef765cdd8e86a1f1018c319f62a311a2b Execute the settings_write plan and pass the driver receipt to acknowledged.
 pub(super) async fn set_board(
     db: &Database,
     season: &str,
     expected: i64,
     places: u32,
 ) -> StoreResult<i64> {
-    if !valid_name(season) || expected < 0 {
-        return Err("invalid season or revision".into());
-    }
-    leaderboard::check_limit(places)?;
-    let plan = board_policy::settings_write(season, expected, places)
-        .ok_or("settings revision exhausted")?;
+    let plan = board_policy::settings_write(season, expected, places)?;
     let (filter, update) = settings_documents(&plan);
     let receipt = collection(db, SETTINGS)
         .update_one(filter, update)
@@ -38,6 +34,7 @@ pub(super) async fn set_board(
         .ok_or_else(|| "settings version conflict".into())
 }
 
+// verus-boundary 38b021dc89ed327a456f1419cee14fe8ad977570aa17c33568a729fdf57258da Convert the verified filter and update fields into BSON documents.
 fn settings_documents(plan: &SettingsWrite<'_>) -> (Document, Document) {
     let filter = plan
         .filter
@@ -61,6 +58,7 @@ fn settings_documents(plan: &SettingsWrite<'_>) -> (Document, Document) {
     (filter, update)
 }
 
+// verus-boundary 660d17d32dee90b28ebcf5184524e64f600e4da912b6a3cedbc63ca8d976a470 Query MongoDB and decode the stored revision and place count.
 pub(super) async fn settings(db: &Database, season: &str) -> StoreResult<(i64, u32)> {
     if !valid_name(season) {
         return Err("invalid season".into());
@@ -83,16 +81,19 @@ enum ViewEvent {
 impl Aggregate for Views {
     type Event = ViewEvent;
 
+    // verus-boundary 840bb2aff4eaba9510c2e18b1f0455bce6d7d631a99fd7325c06112cf208c922 Adapt the verified viewed counter transition to the Aggregate callback.
     fn apply(&mut self, ViewEvent::Viewed: ViewEvent) -> StoreResult<()> {
         self.0 = board_policy::viewed(self.0).ok_or("view count exhausted")?;
         Ok(())
     }
 }
 
+// verus-boundary be48fe48bb39123a0df19eeebc390b2bb373a85a3c894bf4315a85023a0e13d0 Bind a MongoDB journal to the libp2p peer's textual ID.
 fn view_journal(db: &Database, peer: PeerId) -> StoreResult<Journal> {
     Journal::mongo(db, &format!("board-views/{peer}"))
 }
 
+// verus-boundary ef39fd001fdc7c73847a272f45254af41763286a92ce3878f2c58e0e4c811b5c Restore the writer's committed view events via the journal.
 pub(super) async fn committed_views(db: &Database, peer: PeerId) -> StoreResult<u64> {
     Ok(view_journal(db, peer)?.restore::<Views>().await?.0.state.0)
 }
@@ -119,6 +120,7 @@ pub(super) struct Viewer {
 }
 
 impl Viewer {
+    // verus-boundary 57c7050cfafb0d922b5952f0fe7f3246f87ff8e7936e71063390e97726029f07 Construct a Viewer actor with its MongoDB handle, Redis client state and libp2p ID.
     pub(super) fn new(peer: PeerId, database: Database) -> Self {
         Self {
             database,
@@ -129,6 +131,7 @@ impl Viewer {
         }
     }
 
+    // verus-boundary 3a0b7e9f3f1e8ec9d51015c9d3afa42d8a02c0f867bbe08b53428d11f91bc588 Dispatch Kameo View messages and encode terminal replies from the service clients.
     async fn execute(&mut self, view: View) -> StoreResult<String> {
         match view {
             View::Follow(season) => {
@@ -157,6 +160,7 @@ impl Viewer {
         }
     }
 
+    // verus-boundary a0d4b6cb6f9d408ae3e345159f68f97c368e3aa769f28eb27fded1a75065fbc7 Resolve the session via followed_season and issue the Redis list mutation.
     async fn edit_pin(&mut self, user: &str, result: &str, pin: bool) -> StoreResult<String> {
         let season = board_policy::followed_season(&self.season)?;
         watchlist::edit(
@@ -170,6 +174,7 @@ impl Viewer {
         .await
     }
 
+    // verus-boundary de0d474461da389fd5c4b1d1d2c36365ab598ee6f728daab81dc2a0144752f82 Convert board_policy::follow rejection to the viewer's boxed StoreResult error.
     fn follow(&mut self, season: &str) -> StoreResult<()> {
         if !board_policy::follow(&mut self.season, season) {
             return Err("invalid season".into());
@@ -177,6 +182,7 @@ impl Viewer {
         Ok(())
     }
 
+    // verus-boundary c3b92ad30437c35fcf18fb3d89f84e592f68cc14dcd671b545e665bf157cb854 Combine two MongoDB reads with a best-effort actor write and format the reply.
     async fn board(&mut self) -> StoreResult<String> {
         let season = board_policy::followed_season(&self.season)?;
         let (revision, places) = settings(&self.database, season).await?;
@@ -192,6 +198,7 @@ impl Viewer {
         Ok(format!("board={rows} settings={revision} view={meter}"))
     }
 
+    // verus-boundary 0718eb40b18f99e2d967060a49f0c86fa8632fb4d093f1b1cb8a5ae101d6b048 Lazily open a write-behind entity and await its ViewEvent acknowledgement.
     async fn count_view(&mut self) -> StoreResult<i64> {
         // A fresh peer identity per process gives every writer its own event stream.
         if self.writer.is_none() {
@@ -210,6 +217,7 @@ impl Viewer {
             .await?)
     }
 
+    // verus-boundary 0bfdfa09ce85e6f94759e37fd9aa8688fe2305d4b35b285a16204d9b9be8bba1 Await the optional write-behind entity's durable flush.
     async fn flush(&self) -> StoreResult<()> {
         if let Some(writer) = &self.writer {
             writer.flush().await?;
@@ -221,6 +229,7 @@ impl Viewer {
 impl Message<View> for Viewer {
     type Reply = Result<String, String>;
 
+    // verus-boundary 90d5b5c2f83ad3cb626a625606ec637277bedf3824368f935aba0e17acb3d8d3 Convert Kameo mailbox replies into the remote string result.
     async fn handle(&mut self, view: View, _: &mut Context<Self, Self::Reply>) -> Self::Reply {
         self.execute(view).await.map_err(|error| error.to_string())
     }

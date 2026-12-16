@@ -1,26 +1,10 @@
 //! Redis Pub/Sub channels span all database indices on a server. The application
 //! prefix and season scope the audience. Messages are live notifications only.
-use super::valid_name;
+use super::board_policy::{channel, validate_message};
 use chrono_kameo_es::StoreResult;
 use futures::StreamExt;
 use redis::aio::{MultiplexedConnection, PubSub};
 use std::time::Duration;
-
-fn channel(season: &str) -> StoreResult<String> {
-    if !valid_name(season) {
-        return Err("invalid broadcast season".into());
-    }
-    Ok(format!("chrono-kameo-es:live:broadcast:{season}"))
-}
-
-fn validate_message(message: &str) -> StoreResult<()> {
-    if message.len() > 128 || !valid_name(message) {
-        return Err(
-            "broadcast message must be 1..=128 ASCII letters, digits, '.', '_' or '-'".into(),
-        );
-    }
-    Ok(())
-}
 
 #[derive(Default)]
 pub(super) struct Broadcast {
@@ -28,6 +12,7 @@ pub(super) struct Broadcast {
 }
 
 impl Broadcast {
+    // verus-boundary 7ffae66f7ac040aa85390c2700441c2c38d64ea8a37bd1215063a9fada3afccd Await Redis channel acknowledgement under a Tokio timeout before finish_subscribe.
     pub(super) async fn subscribe(
         &mut self,
         client: &redis::Client,
@@ -47,10 +32,12 @@ impl Broadcast {
         )?)
     }
 
+    // verus-boundary 9247df569f7f77673a276cb048288ff7004beeba494460a54fe959d4e5237f94 Drop the Redis PubSub socket via the verified disconnect operation.
     pub(super) fn disconnect(&mut self) {
-        self.subscription = None;
+        super::live_policy::disconnect(&mut self.subscription);
     }
 
+    // verus-boundary f145195e7eaa43f103d52019a52c8843127ff65bfeb68ec45c96ae7c306ee31c Await Redis frames or timeout and pass the outcome to finish_receive.
     pub(super) async fn next(&mut self, wait_ms: u64) -> StoreResult<Option<String>> {
         if !super::live_policy::valid_wait(wait_ms) {
             return Err("broadcast wait must be 1..=5000 milliseconds".into());
@@ -76,6 +63,7 @@ impl Broadcast {
     }
 }
 
+// verus-boundary 58ded72182482ef6817f8856b2a114815bf1a9830ec0dc9f719ceb842482bfd9 Send the validated message to Redis PUBLISH and return its subscriber count.
 pub(super) async fn publish(
     connection: &mut MultiplexedConnection,
     season: &str,

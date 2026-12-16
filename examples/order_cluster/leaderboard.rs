@@ -1,6 +1,6 @@
 //! Immutable result streams and a rebuildable, one-document-per-result read model.
 use super::{
-    board_policy::{self, Contribution, Submission},
+    board_policy::{self, check_limit, Contribution, Submission},
     collection,
     ranking_policy::{self, Value},
     valid_name,
@@ -19,11 +19,13 @@ use serde_json::json;
 
 const CONTRIBUTIONS: &str = "leaderboardContributions";
 
+// verus-boundary 262794f451100702e6540aa724f4cd2c5dc2d6f21ef411fb1b50e83b2448858a Decode the verified byte-oriented leaderboard key with Rust UTF-8 validation.
 fn key_string(bytes: Vec<u8>) -> String {
     // The verified builder concatenates UTF-8 inputs and ASCII separators.
     String::from_utf8(bytes).expect("leaderboard key is assembled from UTF-8 components")
 }
 
+// verus-boundary 4ee278ddff3f18e003039b01d678c1916a22ae7bade8504bbce194605ca723c9 Adapt string inputs to ranking_policy::stream_id and decode its UTF-8 wire key.
 pub(super) fn stream_name(season: &str, result: &str) -> String {
     key_string(ranking_policy::stream_id(
         season.as_bytes(),
@@ -32,6 +34,7 @@ pub(super) fn stream_name(season: &str, result: &str) -> String {
 }
 
 impl From<Value> for Bson {
+    // verus-boundary baf911b058a1dc99ceaba015be9f4ade35c9cb37cf442d737cc7f93719b97648 Convert the verified ordered Value tree into the MongoDB driver's BSON types.
     fn from(value: Value) -> Self {
         match value {
             Value::Text(text) => text.into(),
@@ -53,6 +56,7 @@ impl From<Value> for Bson {
     }
 }
 
+// verus-boundary 135ea449830d33615622726cfeffce9c0ecfd7c99f27391f588821a0f8a75fd8 Extract the driver document for a verified filter or aggregation stage.
 fn document(value: Value) -> Document {
     match Bson::from(value) {
         Bson::Document(doc) => doc,
@@ -61,13 +65,7 @@ fn document(value: Value) -> Document {
 }
 
 impl Contribution {
-    fn validate(&self) -> StoreResult<()> {
-        Ok(board_policy::validate_score(
-            self.player.as_bytes(),
-            self.points,
-        )?)
-    }
-
+    // verus-boundary ac0ba7efd17022d536b045f99e42b67d30ff21e6450e43e5254fb8bf9d78b61b Serialize the contribution and await the MongoDB projection receipt.
     async fn project(
         &self,
         target: &MongoProjection,
@@ -84,15 +82,15 @@ struct ScoredResult(Option<Contribution>);
 impl Aggregate for ScoredResult {
     type Event = Contribution;
 
+    // verus-boundary 1e6d225552f4fd6fd8474735b1622fd68bd0e6dba6306d243fcdc887b183628f Adapt the verified validate_score and record operations to Aggregate and StoreResult.
     fn apply(&mut self, value: Contribution) -> StoreResult<()> {
-        value.validate()?;
-        if !board_policy::record(&mut self.0, value) {
-            return Err("result already recorded".into());
-        }
+        board_policy::validate_score(value.player.as_bytes(), value.points)?;
+        board_policy::record(&mut self.0, value)?;
         Ok(())
     }
 }
 
+// verus-boundary a5913187c8242a3d3e3e5ef0615cafeab359779a1a4ba4fae1ee529525ee6b8c Execute the immutable command and project the revision selected by score_projection.
 pub(super) async fn score(
     db: &Database,
     season: &str,
@@ -107,7 +105,7 @@ pub(super) async fn score(
         player: player.into(),
         points,
     };
-    submitted.validate()?;
+    board_policy::validate_score(player.as_bytes(), points)?;
     let stream = stream_name(season, result);
     let journal = Journal::mongo(db, &stream)?;
     let mut entity = Entity::<ScoredResult>::open(journal, false);
@@ -120,14 +118,11 @@ pub(super) async fn score(
             },
         )
         .await;
-    let (status, revision) = match decision {
-        Ok(revision) => ("recorded", revision),
-        // An immutable result always has exactly one committed event. Retrying
-        // a confirmed result repairs a crash between the event and projection.
-        Err(CommandError::Rejected("duplicate")) => ("duplicate", 1),
-        Err(CommandError::Rejected(reason)) => return Err(reason.into()),
+    let (status, revision) = board_policy::score_projection(match decision {
+        Ok(revision) => Ok(revision),
+        Err(CommandError::Rejected(reason)) => Err(reason),
         Err(CommandError::Unavailable(error)) => return Err(error),
-    };
+    })?;
     submitted
         .project(
             &MongoProjection(collection(db, CONTRIBUTIONS)),
@@ -139,6 +134,7 @@ pub(super) async fn score(
 }
 
 /// The public card is the same immutable contribution used by the ranking.
+// verus-boundary 258594eba99bc1f564503b78117d000f80c1925b2077afcbe7fdcd4b1f4dabf5 Fetch and deserialize a contribution from MongoDB by its verified key.
 pub(super) async fn card(
     db: &Database,
     season: &str,
@@ -152,13 +148,7 @@ pub(super) async fn card(
         .transpose()?)
 }
 
-pub(super) fn check_limit(limit: u32) -> StoreResult<()> {
-    if !board_policy::valid_limit(limit) {
-        return Err("limit must be between 1 and 100".into());
-    }
-    Ok(())
-}
-
+// verus-boundary 414592533e856b5483c179935a07c166d8a322d4107b5c3c58298b80cb4bb511 Run the verified pipeline and decode BSON rows, enforcing ranked_row before publication.
 pub(super) async fn top(
     db: &Database,
     season: &str,
@@ -189,6 +179,7 @@ pub(super) async fn top(
     Ok(rows)
 }
 
+// verus-boundary 223b0446ef3bca5eb93f6f5d3a4642a2a3eea12928b285ed3490effba11ff7d9 Scan MongoDB bindings and replay committed aggregates into the projection.
 pub(super) async fn rebuild(db: &Database, season: &str) -> StoreResult<usize> {
     if !valid_name(season) {
         return Err("invalid season".into());

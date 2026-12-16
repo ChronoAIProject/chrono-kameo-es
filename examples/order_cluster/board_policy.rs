@@ -2,7 +2,10 @@
 use std::collections::BTreeMap;
 #[cfg(verus_keep_ghost)]
 use vstd::{
-    laws_cmp::obeys_cmp, laws_eq::obeys_concrete_eq, prelude::*,
+    laws_cmp::{obeys_cmp, obeys_cmp_concrete_eq},
+    laws_eq::obeys_concrete_eq,
+    prelude::*,
+    std_specs::{btree::btree_map_wf, iter::IteratorSpec},
     string::StringSliceAdditionalSpecFns,
 };
 
@@ -22,6 +25,10 @@ verus! {
         bytes.len() > 0 && forall|i: int| 0 <= i < bytes.len() ==> name_byte(#[trigger] bytes[i])
     }
 
+    pub open spec fn bounded(value: &str) -> bool {
+        value.spec_bytes().len() <= 128 && valid_name_bytes(value.spec_bytes())
+    }
+
     pub open spec fn name_byte(c: u8) -> bool {
         48 <= c <= 57 || 65 <= c <= 90 || 97 <= c <= 122 || c == 46 || c == 95 || c == 45
     }
@@ -30,7 +37,7 @@ verus! {
 #[cfg_attr(verus_keep_ghost, verus_spec(valid =>
     ensures valid == valid_name_bytes(name@)
 ))]
-pub(crate) fn valid_name(name: &[u8]) -> bool {
+pub(crate) fn valid_identifier(name: &[u8]) -> bool {
     let mut i = 0;
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant i <= name.len(),
@@ -48,12 +55,174 @@ pub(crate) fn valid_name(name: &[u8]) -> bool {
     !name.is_empty()
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(valid =>
+    ensures valid == valid_name_bytes(value.spec_bytes())
+))]
+pub(crate) fn valid_name(value: &str) -> bool {
+    valid_identifier(value.as_bytes())
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok == (has_address && !local && !pending)
+))]
+pub(crate) fn admit_seed(has_address: bool, local: bool, pending: bool) -> bool {
+    has_address && !local && !pending
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok == (replies.len() == 3 && (
+        (replies[0]@ == first@ && replies[1]@ == retry@ && replies[2]@ == retry@) ||
+        (replies[1]@ == first@ && replies[0]@ == retry@ && replies[2]@ == retry@) ||
+        (replies[2]@ == first@ && replies[0]@ == retry@ && replies[1]@ == retry@)))
+))]
+pub(crate) fn one_commit(replies: &[&str], first: &str, retry: &str) -> bool {
+    let [a, b, c] = replies else { return false };
+    (*a == first && *b == retry && *c == retry)
+        || (*b == first && *a == retry && *c == retry)
+        || (*c == first && *a == retry && *b == retry)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok == (reported@ == host@ && actor@ != stopped@ && result@ == "already shipped"@
+        && (prior.is_none() || prior.unwrap()@ == actor@))
+))]
+pub(crate) fn recovered_shipment(
+    host: &str,
+    stopped: &str,
+    prior: Option<&str>,
+    reported: &str,
+    actor: &str,
+    result: &str,
+) -> bool {
+    if let Some(previous) = prior {
+        if previous != actor {
+            return false;
+        }
+    }
+    reported == host && actor != stopped && result == "already shipped"
+}
+
 /// Redis bookmarks and card keys carry a bounded identifier for each component.
 #[cfg_attr(verus_keep_ghost, verus_spec(valid =>
     ensures valid == (name.len() <= 128 && valid_name_bytes(name@))
 ))]
 pub(crate) fn audience_id(name: &[u8]) -> bool {
-    name.len() <= 128 && valid_name(name)
+    name.len() <= 128 && valid_identifier(name)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(key =>
+    ensures key@ == prefix@ + database@ + ":"@ + id@
+))]
+fn scoped_key(prefix: &str, database: &str, id: &str) -> String {
+    #[cfg(verus_keep_ghost)]
+    proof! { reveal_strlit(":"); }
+    let mut key = prefix.to_owned();
+    key.push_str(database);
+    key.push(':');
+    key.push_str(id);
+    key
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(key =>
+    ensures key@ == "order/"@ + id@
+))]
+pub(crate) fn order_name(id: &str) -> String {
+    let mut key = "order/".to_owned();
+    key.push_str(id);
+    key
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(key =>
+    ensures key@ == "order-host/"@ + name@
+))]
+pub(crate) fn host_name(name: &str) -> String {
+    let mut key = "order-host/".to_owned();
+    key.push_str(name);
+    key
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(key =>
+    ensures key@ == "chrono-kameo-es:presence:"@ + season@
+))]
+pub(crate) fn presence_key(season: &str) -> String {
+    let mut key = "chrono-kameo-es:presence:".to_owned();
+    key.push_str(season);
+    key
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(key =>
+    ensures key.is_ok() == bounded(user),
+            key.is_ok() ==> key.unwrap()@ == "chrono-kameo-es:bookmark:v1:"@ + database@ + ":"@ + user@
+))]
+pub(crate) fn bookmark_key(database: &str, user: &str) -> Result<String, &'static str> {
+    if !audience_id(user.as_bytes()) {
+        return Err("invalid bookmark account (1..=128 identifier bytes)");
+    }
+    Ok(scoped_key("chrono-kameo-es:bookmark:v1:", database, user))
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(key =>
+    ensures key.is_ok() == bounded(account),
+            key.is_ok() ==> key.unwrap()@ == "chrono-kameo-es:pins:v1:"@ + database@ + ":"@ + account@
+))]
+pub(crate) fn watchlist_key(database: &str, account: &str) -> Result<String, &'static str> {
+    if !audience_id(account.as_bytes()) {
+        return Err("invalid watchlist account (1..=128 identifier bytes)");
+    }
+    Ok(scoped_key("chrono-kameo-es:pins:v1:", database, account))
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(key =>
+    ensures key.is_ok() == bounded(season),
+            key.is_ok() ==> key.unwrap()@ == "chrono-kameo-es:venue:v1:"@ + database@ + ":"@ + season@
+))]
+pub(crate) fn venue_key(database: &str, season: &str) -> Result<String, &'static str> {
+    if !audience_id(season.as_bytes()) {
+        return Err("invalid venue season (1..=128 identifier bytes)");
+    }
+    Ok(scoped_key("chrono-kameo-es:venue:v1:", database, season))
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(key =>
+    ensures key@ == "chrono-kameo-es:card:v1:"@ + database@ + ":"@ + season@ + ":"@ + result@
+))]
+pub(crate) fn card_key(database: &str, season: &str, result: &str) -> String {
+    #[cfg(verus_keep_ghost)]
+    proof! { reveal_strlit(":"); }
+    let mut key = scoped_key("chrono-kameo-es:card:v1:", database, season);
+    key.push(':');
+    key.push_str(result);
+    key
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok == (bounded(season) && bounded(result))
+))]
+pub(crate) fn audience_result(season: &str, result: &str) -> bool {
+    audience_id(season.as_bytes()) && audience_id(result.as_bytes())
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(key =>
+    ensures key.is_ok() == valid_name_bytes(season.spec_bytes()),
+            key.is_ok() ==> key.unwrap()@ == "chrono-kameo-es:live:broadcast:"@ + season@
+))]
+pub(crate) fn channel(season: &str) -> Result<String, &'static str> {
+    if !valid_name(season) {
+        return Err("invalid broadcast season");
+    }
+    let mut key = "chrono-kameo-es:live:broadcast:".to_owned();
+    key.push_str(season);
+    Ok(key)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    ensures result.is_ok() == bounded(message)
+))]
+pub(crate) fn validate_message(message: &str) -> Result<(), &'static str> {
+    if !audience_id(message.as_bytes()) {
+        return Err("broadcast message must be 1..=128 ASCII letters, digits, '.', '_' or '-'");
+    }
+    Ok(())
 }
 
 /// Binary collation for leaderboard ties.
@@ -90,17 +259,46 @@ pub(crate) struct Contribution {
     pub(crate) points: i32,
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(inserted =>
-    ensures inserted == old(prior).is_none(),
-            inserted ==> *prior == Some(value),
-            !inserted ==> *prior == *old(prior)
+#[cfg_attr(verus_keep_ghost, verus_spec(reply =>
+    ensures reply.is_ok() == old(prior).is_none(),
+            reply.is_ok() ==> *final(prior) == Some(value),
+            reply.is_err() ==> *final(prior) == *old(prior)
 ))]
-pub(crate) fn record(prior: &mut Option<Contribution>, value: Contribution) -> bool {
+pub(crate) fn record(
+    prior: &mut Option<Contribution>,
+    value: Contribution,
+) -> Result<(), &'static str> {
     if prior.is_some() {
-        return false;
+        return Err("result already recorded");
     }
     *prior = Some(value);
-    true
+    Ok(())
+}
+
+/// A duplicate confirms the single immutable event even if its projection was lost.
+#[cfg_attr(verus_keep_ghost, verus_spec(reply =>
+    ensures match decision {
+        Ok(rev) => reply == Result::<_, &'static str>::Ok(("recorded", rev)),
+        Err(reason) => if reason@ == "duplicate"@ {
+            reply == Result::<_, &'static str>::Ok(("duplicate", 1i64))
+        } else {
+            reply.is_err() && reply.unwrap_err() == reason
+        }
+    }
+))]
+pub(crate) fn score_projection(
+    decision: Result<i64, &'static str>,
+) -> Result<(&'static str, i64), &'static str> {
+    match decision {
+        Ok(revision) => Ok(("recorded", revision)),
+        Err(reason) => {
+            if reason == "duplicate" {
+                Ok(("duplicate", 1))
+            } else {
+                Err(reason)
+            }
+        }
+    }
 }
 
 pub(crate) enum Submission {
@@ -131,6 +329,17 @@ pub(crate) fn valid_limit(limit: u32) -> bool {
     (1..=100).contains(&limit)
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(reply =>
+    ensures reply.is_ok() == (1 <= limit <= 100)
+))]
+pub(crate) fn check_limit(limit: u32) -> Result<(), &'static str> {
+    if valid_limit(limit) {
+        Ok(())
+    } else {
+        Err("limit must be between 1 and 100")
+    }
+}
+
 /// The BSON field names, comparison operands and update operator of the actual write.
 #[derive(Copy, Clone)]
 pub(crate) enum FilterValue<'a> {
@@ -146,8 +355,9 @@ pub(crate) struct SettingsWrite<'a> {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(plan =>
-    ensures plan.is_some() == (0 <= expected < i64::MAX),
-        plan.is_some() ==> ({
+    ensures plan.is_ok() == (valid_name_bytes(season.spec_bytes()) && 1 <= places <= 100 &&
+                              0 <= expected < i64::MAX),
+        plan.is_ok() ==> ({
             let p = plan.unwrap();
             &&& p.filter[0] == Some(("_id", FilterValue::Season(season)))
             &&& p.upsert == (expected == 0)
@@ -162,13 +372,16 @@ pub(crate) fn settings_write(
     season: &str,
     expected: i64,
     places: u32,
-) -> Option<SettingsWrite<'_>> {
-    if expected < 0 {
-        return None;
+) -> Result<SettingsWrite<'_>, &'static str> {
+    if !valid_name(season) || expected < 0 {
+        return Err("invalid season or revision");
     }
-    let next = expected.checked_add(1)?;
+    check_limit(places)?;
+    let next = expected
+        .checked_add(1)
+        .ok_or("settings revision exhausted")?;
     let create = expected == 0;
-    Some(SettingsWrite {
+    Ok(SettingsWrite {
         filter: [
             Some(("_id", FilterValue::Season(season))),
             if create {
@@ -256,11 +469,11 @@ pub(crate) fn activation<T>(cached: Option<(T, bool)>) -> Activation<T> {
 
 #[cfg_attr(verus_keep_ghost, verus_spec(updated =>
     ensures updated == valid_name_bytes(name.spec_bytes()),
-            updated ==> season.is_some() && season.unwrap()@ == name@,
-            !updated ==> *season == *old(season)
+            updated ==> final(season).is_some() && final(season).unwrap()@ == name@,
+            !updated ==> *final(season) == *old(season)
 ))]
 pub(crate) fn follow(season: &mut Option<String>, name: &str) -> bool {
-    if !valid_name(name.as_bytes()) {
+    if !valid_name(name) {
         return false;
     }
     *season = Some(name.to_owned());
@@ -283,7 +496,7 @@ pub(crate) fn followed_season(season: &Option<String>) -> Result<&str, &'static 
     ensures result.is_ok() == (valid_name_bytes(player@) && points > 0)
 ))]
 pub(crate) fn validate_score(player: &[u8], points: i32) -> Result<(), &'static str> {
-    if !valid_name(player) {
+    if !valid_identifier(player) {
         return Err("invalid player");
     }
     if points <= 0 {
@@ -338,7 +551,7 @@ pub(crate) fn owners<T>() -> Owners<T> {
 impl<T> Owners<T> {
     #[cfg_attr(verus_keep_ghost, verus_spec(
         requires old(self).valid(),
-        ensures self.valid(), self.seen@ == old(self).seen@.push((member, rank))
+        ensures final(self).valid(), final(self).seen@ == old(self).seen@.push((member, rank))
     ))]
     pub(crate) fn consider(&mut self, member: T, rank: Rank) {
         #[cfg(verus_keep_ghost)]
@@ -381,39 +594,60 @@ impl<T> Owners<T> {
 /// Search the same ordered membership used for rendezvous and cached-actor admission.
 /// The key ordering and peer equality are provided by String and libp2p PeerId.
 #[cfg_attr(verus_keep_ghost, verus_spec(found =>
-    requires obeys_cmp::<K>(), obeys_concrete_eq::<P>(),
+    requires obeys_cmp::<K>(), obeys_concrete_eq::<P>(), btree_map_wf(members),
     ensures found == members@.values().contains(*peer)
 ))]
 pub(crate) fn configured_peer<K: Ord, P: Eq>(members: &BTreeMap<K, P>, peer: &P) -> bool {
     #[cfg(verus_keep_ghost)]
     proof! { reveal(obeys_concrete_eq); }
     let mut peers = members.values();
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(peers.remaining().unref().to_set() == members@.values());
+    }
     #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant obeys_concrete_eq::<P>(), 0 <= peers@.0 <= peers@.1.len(),
-            peers@.1.to_set() == members@.values(),
-            forall|j: int| 0 <= j < peers@.0 ==> #[trigger] peers@.1[j] != *peer,
-        decreases peers@.1.len() - peers@.0
+        invariant obeys_concrete_eq::<P>(),
+            peers.remaining().unref().contains(*peer) == members@.values().contains(*peer),
+        decreases peers.remaining().len()
     ))]
     loop {
+        #[cfg(verus_keep_ghost)]
+        let before: Ghost<Seq<&P>> = verus_exec_expr!(Ghost(peers.remaining()));
         let Some(next) = peers.next() else {
             return false;
         };
         #[cfg(verus_keep_ghost)]
-        proof! { reveal(obeys_concrete_eq); assert(peers@.1[peers@.0 - 1] == *next); }
+        proof! {
+            reveal(obeys_concrete_eq);
+            assert(before@[0] == next);
+            assert(peers.remaining() == before@.drop_first());
+            let all = before@.unref();
+            let rest = peers.remaining().unref();
+            assert(all[0] == *next);
+            if all.contains(*peer) {
+                let i = choose|i: int| 0 <= i < all.len() && all[i] == *peer;
+                if i > 0 {
+                    assert(rest[i - 1] == all[i]);
+                }
+            } else if rest.contains(*peer) {
+                let j = choose|j: int| 0 <= j < rest.len() && rest[j] == *peer;
+                assert(all[j + 1] == rest[j]);
+            }
+        }
         if *next == *peer {
-            #[cfg(verus_keep_ghost)]
-            proof! { assert(peers@.1.contains(*peer)); }
             return true;
         }
     }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(added =>
-    requires obeys_cmp::<K>(), obeys_concrete_eq::<P>(),
+    requires obeys_cmp::<K>(), obeys_cmp_concrete_eq::<K>(), obeys_concrete_eq::<P>(),
+             btree_map_wf(old(members)),
     ensures added == (!old(members)@.contains_key(name) && !old(members)@.values().contains(peer)),
-            old(members)@.is_injective() ==> members@.is_injective(),
-            added ==> members@ == old(members)@.insert(name, peer),
-            !added ==> members@ == old(members)@
+            btree_map_wf(final(members)),
+            old(members)@.is_injective() ==> final(members)@.is_injective(),
+            added ==> final(members)@ == old(members)@.insert(name, peer),
+            !added ==> final(members)@ == old(members)@
 ))]
 pub(crate) fn add_member<K: Ord, P: Eq>(members: &mut BTreeMap<K, P>, name: K, peer: P) -> bool {
     if members.contains_key(&name) || configured_peer(members, &peer) {
@@ -424,7 +658,8 @@ pub(crate) fn add_member<K: Ord, P: Eq>(members: &mut BTreeMap<K, P>, name: K, p
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(allowed =>
-    requires obeys_cmp::<K>(), obeys_concrete_eq::<P>(),
+    requires obeys_cmp::<K>(), obeys_cmp_concrete_eq::<K>(), obeys_concrete_eq::<P>(),
+             btree_map_wf(members),
     ensures allowed == (members@.contains_key(*name) && members@[*name] == *peer)
 ))]
 pub(crate) fn named_member<K: Ord, P: Eq>(members: &BTreeMap<K, P>, name: &K, peer: &P) -> bool {

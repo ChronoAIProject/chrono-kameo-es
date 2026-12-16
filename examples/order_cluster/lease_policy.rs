@@ -4,36 +4,37 @@
 use vstd::prelude::*;
 
 macro_rules! lease_script {
-    ($($step:ident => $lua:literal),+ $(,)?) => {
-        #[cfg_attr(verus_keep_ghost, verus_verify)]
-        pub(crate) fn presence_script() -> &'static str {
-            concat!(
-                "local clock = redis.call('TIME')\n",
-                "local now = tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)\n",
-                $($lua, "\n",)+
-            )
-        }
-
-        #[cfg(verus_keep_ghost)]
-        verus! {
-            spec fn execute(initial: Presence, now: int, heartbeat: Option<(Session, int)>) -> Presence {
-                let state = initial;
-                $(let state = $step(state, now, heartbeat);)+
-                state
-            }
-        }
+    ($mode:ident $($arg:ident)*) => {
+        lease_script!(@$mode $($arg)*;
+            prune => "redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now)",
+            renew => "if ARGV[1] then redis.call('ZADD', KEYS[1], now + tonumber(ARGV[2]), ARGV[1]) end",
+            expire => "if ARGV[1] then\n    local latest = redis.call('ZRANGE', KEYS[1], -1, -1, 'WITHSCORES')\n    redis.call('PEXPIREAT', KEYS[1], latest[2])\nend",
+            count => "return redis.call('ZCARD', KEYS[1])",
+        )
     };
+    (@lua; $($step:ident => $lua:literal),+ $(,)?) => {
+        concat!(
+            "local clock = redis.call('TIME')\n",
+            "local now = tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)\n",
+            $($lua, "\n",)+
+        )
+    };
+    (@execute $initial:ident $now:ident $heartbeat:ident; $($step:ident => $lua:literal),+ $(,)?) => {{
+        let state = $initial;
+        $(let state = $step(state, $now, $heartbeat);)+
+        state
+    }};
 }
 
-lease_script!(
-    prune => "redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now)",
-    renew => "if ARGV[1] then redis.call('ZADD', KEYS[1], now + tonumber(ARGV[2]), ARGV[1]) end",
-    expire => "if ARGV[1] then\n    local latest = redis.call('ZRANGE', KEYS[1], -1, -1, 'WITHSCORES')\n    redis.call('PEXPIREAT', KEYS[1], latest[2])\nend",
-    count => "return redis.call('ZCARD', KEYS[1])",
-);
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub(crate) const PRESENCE_SCRIPT: &str = lease_script!(lua);
 
 #[cfg(verus_keep_ghost)]
 verus! {
+    spec fn execute(initial: Presence, now: int, heartbeat: Option<(Session, int)>) -> Presence {
+        lease_script!(execute initial now heartbeat)
+    }
+
     // One map models one season's binary session members and millisecond scores.
     type Session = Seq<u8>;
     type Leases = Map<Session, int>;
@@ -89,12 +90,11 @@ verus! {
     /// integer millisecond scores (now + ttl <= 2^53), unique binary members,
     /// and removal of an empty key. This protocol owns its season keys.
     proof fn presence_contract(old: Presence, now: int, beat: Option<(Session, int)>)
-        requires old.leases.dom().finite(), expires_at_last(old),
+        requires expires_at_last(old),
                  beat.is_some() ==> 1 <= beat.unwrap().1 <= 60_000,
         ensures ({
             let out = execute(old, now, beat);
             let alive = active(old.leases, now);
-            &&& out.leases.dom().finite()
             &&& expires_at_last(out)
             &&& forall|k: Session| #[trigger] out.leases.dom().contains(k) ==> out.leases[k] > now
             &&& out.reply == Some(out.leases.dom().len())
@@ -110,9 +110,8 @@ verus! {
         let out = execute(old, now, beat);
         let alive = active(old.leases, now);
         assert(alive.dom().subset_of(old.leases.dom()));
-        vstd::set_lib::lemma_set_subset_finite(old.leases.dom(), alive.dom());
         if let Some((key, ttl)) = beat {
-            assert(out.leases.dom() =~= alive.dom().insert(key));
+            assert(out.leases.dom() == alive.dom().insert(key));
             let scores = out.leases.values();
             out.leases.lemma_values_len();
             assert(out.leases.dom().contains(key));

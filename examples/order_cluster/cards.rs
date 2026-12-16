@@ -1,6 +1,6 @@
 //! A saved season belongs to one account. An immutable result card is shared by its readers.
 use super::{
-    board_policy::{audience_id, Contribution},
+    board_policy::{audience_id, audience_result, bookmark_key, card_key, Contribution},
     leaderboard,
     realtime::CommandConnection,
     valid_name,
@@ -12,13 +12,7 @@ const BOOKMARK_SECONDS: u32 = 86_400;
 const CARD_IDLE_SECONDS: u32 = 60;
 const MAX_CACHED_BYTES: usize = 4096;
 
-fn bookmark_key(database: &str, user: &str) -> StoreResult<String> {
-    if !audience_id(user.as_bytes()) {
-        return Err("invalid bookmark account (1..=128 identifier bytes)".into());
-    }
-    Ok(format!("chrono-kameo-es:bookmark:v1:{database}:{user}"))
-}
-
+// verus-boundary c79b9b416aa2e0c086a9eb9f92184479c1f5f72b7255e12f81276f5edd93fefa Send a Redis SET with the bounded account key and bookmark expiry.
 pub(super) async fn save(
     redis: &mut CommandConnection,
     database: &str,
@@ -39,6 +33,7 @@ pub(super) async fn save(
         .await
 }
 
+// verus-boundary ff2bbc98773e3e90535cd48be7aaba7e399e41754abd175e40897dcf78974cb0 Fetch the account bookmark without renewal and check the stored season via audience_id.
 pub(super) async fn resume(
     redis: &mut CommandConnection,
     database: &str,
@@ -54,10 +49,7 @@ pub(super) async fn resume(
     Ok(season)
 }
 
-fn card_key(database: &str, season: &str, result: &str) -> String {
-    format!("chrono-kameo-es:card:v1:{database}:{season}:{result}")
-}
-
+// verus-boundary f6381008639fe3692e953ac34c79e850a0771575cc67ec9ea66f4600175b204b Query Redis GETEX or MongoDB and serialize a bounded card for opportunistic cache fill.
 pub(super) async fn read(
     redis: &mut CommandConnection,
     db: &Database,
@@ -68,8 +60,8 @@ pub(super) async fn read(
         return Err("invalid result".into());
     }
     // Longer public identifiers remain readable through the original projection.
-    let mut cache_key = (audience_id(season.as_bytes()) && audience_id(result.as_bytes()))
-        .then(|| card_key(db.name(), season, result));
+    let mut cache_key =
+        audience_result(season, result).then(|| card_key(db.name(), season, result));
     if let Some(key) = &cache_key {
         let cached = redis
             .query::<Option<String>>(
