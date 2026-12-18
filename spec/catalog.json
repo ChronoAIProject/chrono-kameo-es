@@ -19,6 +19,17 @@
       ]
     },
     {
+      "id": "chrono-kameo-es/no-database-transactions",
+      "title": "禁止数据库事务，按开发环境选择一致性",
+      "behavior": "所有环境中的库、示例、测试、脚本和新后端都禁止引入数据库事务，含原始命令、间接封装、事务发件箱和分布式事务。各环境在接口保证范围内选择一致性，不能通过配置启用事务。",
+      "acceptance": [
+        "既有 Clippy 检查拒绝已登记的 MongoDB 会话事务和 Redis 事务入口。新增适配器需审查原始命令和依赖行为并登记可检查的禁用入口。",
+        "单文档原子更新、版本冲突、重试和补投仍然可用。调用方可按环境选择权威状态或允许滞后的投影，最低版本未满足时不能宣称已可见。",
+        "严格环境不降低已有写入确认和恢复保证，无法满足时明确失败。"
+      ],
+      "evidence": ["https://github.com/ChronoAIProject/chrono-kameo-es/issues/113"]
+    },
+    {
       "id": "chrono-kameo-es/persistence-and-read-models",
       "title": "Use durable events and indexed projections from Rust",
       "behavior": "Applications choose direct MongoDB CRUD or an explicit Kameo command handler. Actors use versioned events, optional snapshot cleanup and independent read models.",

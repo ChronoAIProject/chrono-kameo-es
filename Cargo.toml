@@ -9,6 +9,9 @@ repository = "https://github.com/ChronoAIProject/chrono-kameo-es"
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_keep_ghost)'] }
 
+[lints.clippy]
+disallowed_methods = "forbid"
+
 [features]
 kafka = ["dep:rdkafka"]
 elasticsearch = ["dep:reqwest"]
