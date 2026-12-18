@@ -594,6 +594,73 @@ pub(crate) fn projection_id(stored: &str, requested: &str) -> bool {
     stored == requested
 }
 
+/// A deletion carries no user fields. Recreating an ID requires its current revision.
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(not(verus_keep_ghost), derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    not(verus_keep_ghost),
+    serde(tag = "kind", content = "data", deny_unknown_fields)
+)]
+pub enum State<T> {
+    Live(T),
+    Deleted,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(deleted =>
+    ensures deleted == (state is Deleted)
+))]
+pub(crate) fn is_deleted<T>(state: &State<T>) -> bool {
+    matches!(state, State::Deleted)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(valid => ensures valid == (id.len() > 0)))]
+pub(crate) fn valid_crud_id(id: &[u8]) -> bool {
+    !id.is_empty()
+}
+
+/// A committed source version or a rejected compare-and-set.
+#[derive(Debug, PartialEq, Eq)]
+pub enum WriteResult {
+    Committed(i64),
+    Conflict,
+}
+
+pub(crate) struct CrudWrite {
+    pub create: bool,
+    pub revision: i64,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(plan =>
+    ensures
+        plan.is_some() == (id.len() > 0 && 0 <= expected < i64::MAX &&
+            (expected > 0 || !delete)),
+        plan.is_some() ==> plan.unwrap().create == (expected == 0),
+        plan.is_some() ==> plan.unwrap().revision as int == expected as int + 1
+))]
+pub(crate) fn crud_write(id: &[u8], expected: i64, delete: bool) -> Option<CrudWrite> {
+    if !valid_crud_id(id) || expected < 0 || (expected == 0 && delete) {
+        return None;
+    }
+    Some(CrudWrite {
+        create: expected == 0,
+        revision: expected.checked_add(1)?,
+    })
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    ensures
+        (result is Committed) == (if plan.create { inserted } else { matched == 1 }),
+        result is Committed ==> result == WriteResult::Committed(plan.revision)
+))]
+pub(crate) fn crud_receipt(plan: CrudWrite, inserted: bool, matched: u64) -> WriteResult {
+    let accepted = if plan.create { inserted } else { matched == 1 };
+    if accepted {
+        WriteResult::Committed(plan.revision)
+    } else {
+        WriteResult::Conflict
+    }
+}
+
 /// A single read of a versioned projection.
 #[derive(Debug, PartialEq, Eq)]
 pub enum QueryResult<T> {
