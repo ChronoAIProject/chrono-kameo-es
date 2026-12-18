@@ -60,7 +60,7 @@ async fn cqrs_old_notice_and_recovery_cannot_reverse_a_live_projection() -> Stor
     assert!(journal.commit(&mut order, Event::Shipped).await?);
     assert_eq!(get(&db, id, 3).await?, QueryResult::Behind { revision: 1 });
 
-    let settings = HashMap::new();
+    let settings = || Ok(HashMap::new());
     let (old, live, recovery) = tokio::join!(
         project_next(&db, &notices, &view, IDLE),
         journal.project_at_least::<Order>(&view, id, 3, summary),
@@ -96,7 +96,7 @@ async fn cqrs_bounded_recovery_continues_after_read_and_write_failures() -> Stor
     let client = Client::with_uri_str(std::env::var("TEST_MONGODB_URI")?).await?;
     let db = client.database(&format!("test_batches_{}", ObjectId::new()));
     let view = order_projection(&db).await?;
-    let settings = HashMap::new();
+    let settings = || Ok(HashMap::new());
     let limit = NonZeroU32::new(2).unwrap();
     let empty = Journal::mongo(&db, "order/a")?;
     assert_eq!(empty.restore::<Order>().await?.0.revision, 0);
@@ -486,7 +486,7 @@ async fn cqrs_measures_bounded_catchup_and_current_round() -> StoreResult<()> {
     let client = Client::with_options(options)?;
     let db = client.database(&format!("test_round_{}", ObjectId::new()));
     let view = order_projection(&db).await?;
-    let settings = HashMap::new();
+    let settings = || Ok(HashMap::new());
     let limit = NonZeroU32::new(8).unwrap();
     for index in 0..32 {
         let id = format!("o{index:02}");

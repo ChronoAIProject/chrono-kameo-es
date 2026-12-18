@@ -1,7 +1,7 @@
 //! Three local order processes. Persistent commands use MONGODB_URI.
 use chrono_kameo_es::{
     projection::{MongoProjection, QueryResult},
-    providers, queue, CommandError, Entity, Journal, StoreResult,
+    providers, queue, CommandError, Entity, Journal, StoreResult, WriteMode,
 };
 use kameo::{
     actor::{ActorRef, Spawn},
@@ -37,8 +37,8 @@ mod business_policy;
 #[path = "order/cqrs.rs"]
 mod cqrs;
 use business_policy::{
-    count_projection, reconciled_orders, recovery_limit, require_projected_revision, write_mode,
-    BatchCounts, ProjectionOutcome, Request, WriteMode,
+    count_projection, reconciled_orders, recovery_limit, require_projected_revision,
+    storage_scenario, BatchCounts, ProjectionOutcome, Request,
 };
 #[path = "order/instances.rs"]
 mod instances;
@@ -87,9 +87,9 @@ fn order_journal(
     Ok(Journal(providers(db, &stream, settings)?))
 }
 
-// verus-boundary f9b65aab8ac8202e650b544986d451cd7326af50f7d521053d92be61b54ae5e1 Open the entity selected by write_mode using the configured storage and queue clients.
-async fn ship(id: &str, settings: &HashMap<String, String>) -> StoreResult<()> {
-    let entity = match write_mode(settings.get("ORDER_WRITE_MODE").map(String::as_str))? {
+// verus-boundary 80b3d718b81ea1ae840dfb86474a41053523fefc7911d1fa3e4b868a0292cebf Open the selected entity using the validated settings.
+async fn ship(id: &str, mode: WriteMode, settings: &HashMap<String, String>) -> StoreResult<()> {
+    let entity = match mode {
         WriteMode::Memory => Entity::memory(),
         WriteMode::WriteBehind => write_behind_order(&database().await?, id, settings).await?,
         WriteMode::Durable => Entity::open(order_journal(&database().await?, id, settings)?, false),
@@ -190,22 +190,25 @@ fn order_bindings(db: &Database) -> mongodb::Collection<Document> {
     db.collection_with_options("stateSnapshots", options)
 }
 
-// verus-boundary 8efca4577cf06ab70e43e7a4d84c0121f5bffbc1a00c197c4b5affba762c0871 Read the bound provider's head and the matching summary before replaying a missing or behind order.
+// verus-boundary e29c33114ccdaf8823bcaca4c58f83c60b77a29941b290f815285d5451d19506 Read the bound provider's head and the matching summary before replaying a missing or behind order.
 async fn reconcile_order(
     db: &Database,
     view: &MongoProjection,
-    settings: &mut HashMap<String, String>,
+    redis_settings: &impl Fn() -> StoreResult<HashMap<String, String>>,
     stream: &str,
     binding: &Document,
 ) -> StoreResult<ProjectionOutcome> {
     let id = stream
         .strip_prefix(ORDER_STREAMS.start)
         .ok_or("invalid order stream binding")?;
-    settings.insert(
-        "EVENT_STORE_PROVIDER".into(),
-        binding.get_str("eventStore")?.into(),
-    );
-    let journal = Journal(providers(db, stream, settings)?);
+    let provider = binding.get_str("eventStore")?;
+    let mut settings = if provider == "redis" {
+        redis_settings()?
+    } else {
+        HashMap::new()
+    };
+    settings.insert("EVENT_STORE_PROVIDER".into(), provider.into());
+    let journal = Journal(providers(db, stream, &settings)?);
     let head = journal.0.events.head().await?;
     if !business_policy::check_order_head(head)? {
         return Ok(ProjectionOutcome::Empty);
@@ -222,11 +225,11 @@ async fn reconcile_order(
 }
 
 /// The position is the full binding key, including a failed order. Restart a new round from None.
-// verus-boundary 8c1ae79929821b31e3e9e8a49b9de15742a315ea85dd97edef433d786f57191b Limit the MongoDB range scan and account for each attempted order using count_projection.
+// verus-boundary af950ac862468b841db871bf79eda9f70c9c32153abdce52254547ec1b276a3d Limit the MongoDB range scan and account for each attempted order using count_projection.
 async fn reconcile_batch(
     db: &Database,
     view: &MongoProjection,
-    settings: &HashMap<String, String>,
+    settings: &impl Fn() -> StoreResult<HashMap<String, String>>,
     after: Option<&str>,
     limit: NonZeroU32,
 ) -> StoreResult<ReconcileBatch> {
@@ -242,12 +245,11 @@ async fn reconcile_batch(
         .limit(i64::from(limit.get()))
         .batch_size(limit.get())
         .await?;
-    let mut settings = settings.clone();
     let mut batch = ReconcileBatch::default();
     while cursor.advance().await? {
         let binding = cursor.deserialize_current()?;
         let stream = binding.get_str("_id")?;
-        let outcome = match reconcile_order(db, view, &mut settings, stream, &binding).await {
+        let outcome = match reconcile_order(db, view, settings, stream, &binding).await {
             Ok(outcome) => outcome,
             Err(error) => {
                 batch
@@ -264,11 +266,11 @@ async fn reconcile_batch(
 
 /// Run once at host startup or explicit recovery, independent of Redis deliveries.
 /// New or changed orders behind the scan position are covered by the next round.
-// verus-boundary 140c16bed3e3878810b413aa972f2457f4277c00a1e0f1e855ce365cc07f2f35 Fix the round budget from MongoDB and hand off each bounded report before continuing.
+// verus-boundary a19268d96dd812e3ebc0b188ec0a4d143ecd96f09be1b67a5118a51c5623deac Fix the round budget from MongoDB and hand off each bounded report before continuing.
 async fn recover_on_start(
     db: &Database,
     view: &MongoProjection,
-    settings: &HashMap<String, String>,
+    settings: &impl Fn() -> StoreResult<HashMap<String, String>>,
     limit: NonZeroU32,
     mut report: impl FnMut(&ReconcileBatch),
 ) -> StoreResult<usize> {
@@ -297,8 +299,11 @@ async fn recover_on_start(
     }
 }
 
-// verus-boundary 006d028689cfd650139f32f370974f5ad3459ab7a043f15da727add10db869db Open the summary index once and report recovery batches on stderr while preserving CLI totals.
-async fn reconcile(db: &Database, settings: &HashMap<String, String>) -> StoreResult<usize> {
+// verus-boundary 947095a35d6f256f2eb698f5b2937143ab5591b7339ecbd405bacfc78fe27692 Open the summary index once and report recovery batches on stderr while preserving CLI totals.
+async fn reconcile(
+    db: &Database,
+    settings: &impl Fn() -> StoreResult<HashMap<String, String>>,
+) -> StoreResult<usize> {
     let view = order_projection(db).await?;
     recover_on_start(db, &view, settings, NonZeroU32::new(64).unwrap(), |batch| {
         eprintln!("reconcile {:?} last={:?}", batch.counts, batch.last_stream);
@@ -307,21 +312,93 @@ async fn reconcile(db: &Database, settings: &HashMap<String, String>) -> StoreRe
 }
 
 impl Request {
-    // verus-boundary e4771b8158a852053bbdc7690f0eee17d90d360fdc7749c4a1804b7b96db8780 Dispatch a parsed request to the actor or projection clients and print the typed reply.
+    // verus-boundary 7b2632495cd2e45cc5ac0077c713e5cfebe05056fe4216eaead24472827dbbca Read order settings from the worker environment.
     async fn execute(self) -> StoreResult<()> {
+        self.execute_from(|key| std::env::var_os(key)).await
+    }
+
+    // verus-boundary 57984baea450e3dac418f0b0e2dbe98b17eb5d28a39235722749ec2ca1eba0ed Decode selected order settings and dispatch after resolving the request.
+    async fn execute_from(
+        self,
+        read: impl Fn(&str) -> Option<std::ffi::OsString>,
+    ) -> StoreResult<()> {
+        let mut settings = HashMap::new();
+        let load = |settings: &mut HashMap<String, String>, keys: &[&str]| -> StoreResult<()> {
+            for &key in keys {
+                if let Some(value) = read(key) {
+                    let value = value
+                        .into_string()
+                        .map_err(|_| format!("{key} must be UTF-8"))?;
+                    settings.insert(key.into(), value);
+                }
+            }
+            Ok(())
+        };
+        load(
+            &mut settings,
+            &[
+                "ORDER_WRITE_MODE",
+                "EVENT_STORE_PROVIDER",
+                "STATE_STORE_PROVIDER",
+                "WRITE_QUEUE_PROVIDER",
+            ],
+        )?;
+        let mode = storage_scenario(&self).resolve(&settings)?;
+        let redis_settings = || {
+            let mut redis = HashMap::new();
+            load(
+                &mut redis,
+                &["REDIS_URL", "REDIS_AOF_REPLICAS", "REDIS_EVENT_MAX_ENTRIES"],
+            )?;
+            Ok(redis)
+        };
+        if settings
+            .get("EVENT_STORE_PROVIDER")
+            .is_some_and(|s| s == "redis")
+        {
+            settings.extend(redis_settings()?);
+        } else if matches!(
+            self,
+            Self::Submit(_) | Self::Enqueue(_) | Self::Consume | Self::ProjectNext
+        ) {
+            load(&mut settings, &["REDIS_URL"])?;
+        }
+        match settings.get("WRITE_QUEUE_PROVIDER").map(String::as_str) {
+            Some("redis") => load(
+                &mut settings,
+                &["WRITE_QUEUE_REDIS_URL", "WRITE_QUEUE_REDIS_AOF_REPLICAS"],
+            )?,
+            Some("kafka") => load(
+                &mut settings,
+                &[
+                    "WRITE_QUEUE_KAFKA_BROKERS",
+                    "WRITE_QUEUE_KAFKA_TOPIC",
+                    "WRITE_QUEUE_KAFKA_PARTITION",
+                    "WRITE_QUEUE_KAFKA_GROUP",
+                ],
+            )?,
+            _ => {}
+        }
+        let settings = &settings;
+        let redis_url = || {
+            settings
+                .get("REDIS_URL")
+                .map(String::as_str)
+                .ok_or("missing REDIS_URL")
+        };
         match self {
             Self::MemoryDemo => ship_order(Entity::memory()).await?,
-            Self::Ship(id) => ship(&id, &std::env::vars().collect()).await?,
+            Self::Ship(id) => ship(&id, mode.ok_or("missing ship mode")?, settings).await?,
             Self::Project(id) => {
                 let db = database().await?;
-                let journal = order_journal(&db, &id, &std::env::vars().collect())?;
+                let journal = order_journal(&db, &id, settings)?;
                 let target = order_projection(&db).await?;
                 let revision =
                     require_projected_revision(project_order(&journal, &target, &id).await?)?;
                 println!("Projected revision {revision}");
             }
             Self::Reconcile => {
-                let count = reconcile(&database().await?, &std::env::vars().collect()).await?;
+                let count = reconcile(&database().await?, &redis_settings).await?;
                 println!("Reconciled {count} orders");
             }
             Self::Get(id, min) => match cqrs::get(&database().await?, &id, min).await? {
@@ -332,22 +409,21 @@ impl Request {
                 }
             },
             Self::Enqueue(id) => {
-                let commands =
-                    cqrs::commands(&database().await?, &std::env::var("REDIS_URL")?).await?;
+                let commands = cqrs::commands(&database().await?, redis_url()?).await?;
                 let queued = cqrs::enqueue(&commands, &id).await?;
                 println!("Queued {}", queued.message_id);
             }
             Self::Submit(id) => {
                 let db = database().await?;
-                let notices = cqrs::notices(&db, &std::env::var("REDIS_URL")?).await?;
+                let notices = cqrs::notices(&db, redis_url()?).await?;
                 let receipt = cqrs::submit(&db, &notices, &id).await?;
                 println!("Committed revision {}", receipt.revision);
             }
             Self::Consume => {
                 let db = database().await?;
-                let url = std::env::var("REDIS_URL")?;
-                let commands = cqrs::commands(&db, &url).await?;
-                let notices = cqrs::notices(&db, &url).await?;
+                let url = redis_url()?;
+                let commands = cqrs::commands(&db, url).await?;
+                let notices = cqrs::notices(&db, url).await?;
                 match cqrs::consume(&db, &commands, &notices, cqrs::IDLE).await? {
                     Some(receipt) => println!("Committed revision {}", receipt.revision),
                     None => println!("No command received"),
@@ -355,7 +431,7 @@ impl Request {
             }
             Self::ProjectNext => {
                 let db = database().await?;
-                let notices = cqrs::notices(&db, &std::env::var("REDIS_URL")?).await?;
+                let notices = cqrs::notices(&db, redis_url()?).await?;
                 let view = order_projection(&db).await?;
                 match cqrs::project_next(&db, &notices, &view, cqrs::IDLE).await? {
                     Some(revision) => println!("Projected revision {revision}"),
@@ -385,6 +461,129 @@ mod tests {
     use super::*;
     use chrono_kameo_es::{projection::ProjectionStore, Record};
     use mongodb::bson::oid::ObjectId;
+
+    #[tokio::test]
+    async fn reads_only_selected_storage_options() {
+        for queue in [None, Some("redis")] {
+            let result = Request::Ship("scratch".into())
+                .execute_from(|key| match key {
+                    "ORDER_WRITE_MODE" => Some("memory".into()),
+                    "EVENT_STORE_PROVIDER" | "STATE_STORE_PROVIDER" => None,
+                    "WRITE_QUEUE_PROVIDER" => queue.map(Into::into),
+                    _ => panic!("unexpected backend setting {key}"),
+                })
+                .await;
+            assert_eq!(result.is_ok(), queue.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn memory_ship_rejects_a_queue_before_accepting_the_order() {
+        let settings: HashMap<String, String> = HashMap::from([
+            ("ORDER_WRITE_MODE".into(), "memory".into()),
+            ("WRITE_QUEUE_PROVIDER".into(), "redis".into()),
+        ]);
+        let err = Request::Ship("scratch".into())
+            .execute_from(|key| settings.get(key).map(std::ffi::OsString::from))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("WRITE_QUEUE_PROVIDER"));
+    }
+
+    #[test]
+    fn order_storage_allowlist() {
+        use chrono_kameo_es::WriteMode::{Durable, Memory, WriteBehind};
+        let ship = Request::Ship("42".into());
+        let project = Request::Project("42".into());
+        let mut samples = Vec::new();
+        let mut accepted = 0;
+        let fixed = [
+            Request::MemoryDemo,
+            Request::Reconcile,
+            Request::Submit("42".into()),
+            Request::Enqueue("42".into()),
+            Request::Consume,
+            Request::ProjectNext,
+            Request::Get("42".into(), 1),
+        ];
+        for mode in [
+            None,
+            Some("memory"),
+            Some("durable"),
+            Some("write_behind"),
+            Some(""),
+            Some("other"),
+        ] {
+            for event in [None, Some("mongo"), Some("redis"), Some(""), Some("other")] {
+                for state in [None, Some("mongo"), Some("redis"), Some("")] {
+                    for queue in [
+                        None,
+                        Some("memory"),
+                        Some("redis"),
+                        Some("kafka"),
+                        Some(""),
+                        Some("other"),
+                    ] {
+                        let settings: HashMap<String, String> = [
+                            ("ORDER_WRITE_MODE", mode),
+                            ("EVENT_STORE_PROVIDER", event),
+                            ("STATE_STORE_PROVIDER", state),
+                            ("WRITE_QUEUE_PROVIDER", queue),
+                            ("MONGODB_URI", Some("shared")),
+                            ("REDIS_URL", Some("shared")),
+                        ]
+                        .into_iter()
+                        .filter_map(|(key, value)| Some((key.into(), value?.into())))
+                        .collect();
+                        let journal = matches!(event, None | Some("mongo" | "redis"))
+                            && matches!(state, None | Some("mongo"));
+                        let expected = match (mode, queue) {
+                            (Some("memory"), None) if event.is_none() && state.is_none() => {
+                                Some(Memory)
+                            }
+                            (None | Some("durable"), None) if journal => Some(Durable),
+                            (Some("write_behind"), None | Some("memory" | "redis")) if journal => {
+                                Some(WriteBehind)
+                            }
+                            (Some("write_behind"), Some("kafka"))
+                                if journal && cfg!(feature = "kafka") =>
+                            {
+                                Some(WriteBehind)
+                            }
+                            _ => None,
+                        };
+                        let mut resolve = |request| {
+                            let start = std::time::Instant::now();
+                            let result = storage_scenario(request).resolve(&settings);
+                            samples.push(start.elapsed().as_nanos());
+                            accepted += usize::from(result.is_ok());
+                            result
+                        };
+                        assert_eq!(resolve(&ship).ok(), expected.map(Some), "{settings:?}");
+                        assert_eq!(
+                            resolve(&project).is_ok(),
+                            mode.is_none() && journal && queue.is_none(),
+                            "{settings:?}"
+                        );
+                        for request in &fixed {
+                            assert_eq!(
+                                resolve(request).is_ok(),
+                                [mode, event, state, queue].iter().all(Option::is_none),
+                                "{request:?} {settings:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(accepted, if cfg!(feature = "kafka") { 50 } else { 44 });
+        samples.sort_unstable();
+        println!(
+            "selectors={} accepted={accepted} p95_ns={}",
+            samples.len(),
+            samples[(samples.len() * 95).div_ceil(100) - 1]
+        );
+    }
 
     #[test]
     fn empty_order_projection_is_reported_as_missing() {
@@ -458,7 +657,9 @@ mod tests {
         assert_eq!(view.0.count_documents(doc! {}).await?, 0);
         db.run_command(doc! {"collMod":"orderSummary", "validator":{"_id":"first"}})
             .await?;
-        let failure = reconcile(db, mongo_settings).await.unwrap_err();
+        let failure = reconcile(db, &|| Ok(mongo_settings.clone()))
+            .await
+            .unwrap_err();
         assert!(failure.to_string().contains(redis_id));
         let expected = doc! {"_id":"first", "revision":3_i64, "shipped":true};
         assert_eq!(view.0.find_one(doc! {}).await?, Some(expected.clone()));
@@ -466,11 +667,11 @@ mod tests {
 
         db.run_command(doc! {"collMod":"orderSummary", "validator":{}})
             .await?;
-        assert_eq!(reconcile(db, mongo_settings).await?, 2);
+        assert_eq!(reconcile(db, &|| Ok(mongo_settings.clone())).await?, 2);
         // Simulate a delayed worker publishing a revision it recovered earlier.
         view.put("first", 2, json!({"shipped": false})).await?;
         assert_eq!(view.0.find_one(doc! {"_id":"first"}).await?, Some(expected));
-        assert_eq!(reconcile(db, redis_settings).await?, 2);
+        assert_eq!(reconcile(db, &|| Ok(redis_settings.clone())).await?, 2);
         assert_eq!(
             view.0.find_one(doc! {"_id":redis_id}).await?,
             Some(doc! {"_id":redis_id, "revision":3_i64, "shipped":true})

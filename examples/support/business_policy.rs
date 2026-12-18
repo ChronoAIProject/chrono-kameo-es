@@ -1,5 +1,9 @@
 //! Dispatch to the three order instances, and account for committed projections.
 #[cfg(verus_keep_ghost)]
+use crate::recovery_policy::StorageScenario;
+#[cfg(not(verus_keep_ghost))]
+use chrono_kameo_es::StorageScenario;
+#[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
 #[cfg_attr(
@@ -185,30 +189,23 @@ pub(crate) fn shipment_notice(id: &str, shipment: Shipment) -> Result<Notice, &'
     })
 }
 
-pub(crate) enum WriteMode {
-    Memory,
-    WriteBehind,
-    Durable,
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(mode =>
-    ensures mode == (
-        if setting.is_some() && setting.unwrap()@ == "memory"@ { Ok(WriteMode::Memory) }
-        else if setting.is_some() && setting.unwrap()@ == "write_behind"@ { Ok(WriteMode::WriteBehind) }
-        else if setting.is_none() || setting.unwrap()@ == "durable"@ { Ok(WriteMode::Durable) }
-        else { Err("choose memory, write_behind or durable") }
-    )
+#[cfg_attr(verus_keep_ghost, verus_spec(scenario =>
+    ensures
+        (scenario == StorageScenario::Write) == (request is Ship),
+        (scenario == StorageScenario::Journal) == (request is Project),
+        (scenario == StorageScenario::Fixed) == (!(request is Ship) && !(request is Project))
 ))]
-pub(crate) fn write_mode(setting: Option<&str>) -> Result<WriteMode, &'static str> {
-    let value = setting.unwrap_or("durable");
-    if value == "memory" {
-        Ok(WriteMode::Memory)
-    } else if value == "write_behind" {
-        Ok(WriteMode::WriteBehind)
-    } else if value == "durable" {
-        Ok(WriteMode::Durable)
-    } else {
-        Err("choose memory, write_behind or durable")
+pub(crate) fn storage_scenario(request: &Request) -> StorageScenario {
+    match request {
+        Request::Ship(_) => StorageScenario::Write,
+        Request::Project(_) => StorageScenario::Journal,
+        Request::MemoryDemo
+        | Request::Reconcile
+        | Request::Submit(_)
+        | Request::Enqueue(_)
+        | Request::Consume
+        | Request::ProjectNext
+        | Request::Get(_, _) => StorageScenario::Fixed,
     }
 }
 

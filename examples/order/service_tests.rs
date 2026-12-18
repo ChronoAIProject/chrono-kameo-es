@@ -73,7 +73,14 @@ async fn measure(db: &Database, url: &str, queued: bool) -> StoreResult<()> {
     let initial = Journal::mongo(db, &order_stream("missed"))?;
     ship_and_flush(Entity::open(initial, false)).await?;
     assert_eq!(
-        recover_on_start(db, &view, &HashMap::new(), NonZeroU32::MIN, |_| {}).await?,
+        recover_on_start(
+            db,
+            &view,
+            &|| panic!("Mongo-only recovery read Redis settings"),
+            NonZeroU32::MIN,
+            |_| {}
+        )
+        .await?,
         1
     );
     assert!(matches!(
