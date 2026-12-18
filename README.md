@@ -2,8 +2,6 @@
 
 这是一个可用 Cargo 引用的 Rust 库，附带显式编写的 Kameo 订单示例。业务给出命令、事件和状态转换。库负责按预期版本持久化事件、处理竞争写入、恢复状态、保存快照，以及把状态投影到可查询的文档。
 
-**0.4.x 长期维护版（LTS）** 从 `v0.4.2` 起提供 12 个月兼容补丁，维护期于 2027-12-03 00:00（UTC+8）结束。[维护政策与升级方法](#04x-长期维护政策)
-
 ## 第一次运行
 
 **所有环境禁止引入数据库事务。** 开发者按环境选择读写确认、权威读取或投影的最低可见版本。见[数据库约束与一致性](docs/storage-contracts.md#数据库约束与一致性)。
@@ -214,7 +212,7 @@ Kafka 的消费组位点保留期也应覆盖最长停机时间。位点过期�
 在业务项目中运行以下命令安装 Git 发行版。Cargo.lock 固定实际采用的提交。
 
 ```sh
-cargo add chrono-kameo-es --git https://github.com/ChronoAIProject/chrono-kameo-es --tag v0.6.0
+cargo add chrono-kameo-es --git https://github.com/ChronoAIProject/chrono-kameo-es --tag v0.7.0
 ```
 
 ```rust,ignore
@@ -378,11 +376,11 @@ mongosh --quiet "$MONGODB_URI" --eval 'EJSON.stringify(db.orderSummary.find().so
 
 订单应用在 MongoDB 确认每次投影写入后继续，整轮完成才成功退出。中途退出或失败时，重新执行 `reconcile` 会从头扫描。已写入的文档保留，等版本或更低版本的投影无须替换它们。再次运行也能覆盖上一轮扫描期间新提交的订单。
 
-## 0.4.x 冻结范围与路线图
+## 历史验收与路线图
 
 本次审计以已发布的 `v0.4.0` 为基线，按首次运行、写入确认、故障恢复、查询重建和后端替换五个使用场景核对。事件溯源的通行做法包括按流做乐观并发控制、用快照缩短回放以及从事件重建最终一致的读模型。本仓有实际接入证据的应用是订单示例和模板 dev 的 ReplayGuard。生产流量、租户规模和延迟目标仍缺实测数据。[设计参照](https://learn.microsoft.com/en-us/azure/architecture/patterns/event-sourcing) · [基线四服务验收](https://github.com/ChronoAIProject/chrono-kameo-es/actions/runs/46921345721) · [模板接入与恢复验收](https://github.com/ChronoAIProject/chrono-app-template/pull/74)
 
-| 使用者要完成的事 | 0.4.x 提供的合同 | 验收与边界 |
+| 使用者要完成的事 | v0.4.0 基线行为 | 验收与边界 |
 | --- | --- | --- |
 | 第一次执行命令 | 零参数订单示例通过 Kameo 调用内存实体。命名订单 `ship ID` 默认持久化。 | 内存演示每次启动都得到版本 1。持久模式缺数据库配置时返回错误。 |
 | 多副本竞争写入 | `Aggregate` 定义事件和状态转换，`Entity::open` 按预期版本提交，发生竞争时重新求值。 | 失败的状态转换不会追加，恢复后的 ReplayGuard 拒绝重复断言。决策函数须能安全地再次执行。 |
@@ -390,29 +388,22 @@ mongosh --quiet "$MONGODB_URI" --eval 'EJSON.stringify(db.orderSummary.find().so
 | 修复缺失或乱序的查询结果 | `Journal::project` 按版本写 MongoDB 或 Elasticsearch，订单示例可用 `reconcile` 枚举并补投。 | 重跑可补回漏投订单，旧投影不能覆盖新版本。其他业务自行提供流枚举或任务投递。 |
 | 替换单个后端 | 实现 `EventStore` 和 `StateStore` 后用 `Journal(Stores { events, states })` 注入。队列通过 `write_behind_with_queue` 注入 `WriteQueue`。读侧向 `project` 传入 `ProjectionStore`。 | 适配器分别承担版本冲突与持久确认、快照单调性、FIFO 重投、投影版本比较。Kafka 和 Elasticsearch 分别通过同名小写 feature 启用。 |
 
-**冻结范围。** 0.4.x 补丁沿用现有公开 Rust 调用方式、默认 feature、各写入模式的成功时刻和 0.4 数据的读取合同。应用可固定 Git 标签并提交 Cargo.lock。补丁修复须覆盖原故障、旧数据恢复及受影响适配器。需要调用方修改代码、改变持久化默认值或迁移数据格式的提案进入下一条兼容性评估线。0.3.x 升级涉及 MongoDB 事件页时，先按照上方存储说明协调同流的读写进程。[Cargo 版本兼容约定](https://doc.rust-lang.org/cargo/reference/semver.html)
+### 升级与故障报告
 
-### 0.4.x 长期维护政策
+从 [GitHub Releases](https://github.com/ChronoAIProject/chrono-kameo-es/releases) 选择目标版本，修改 `Cargo.toml` 中的 `tag`，运行 `cargo update -p chrono-kameo-es`，核对 `Cargo.lock` 中的版本和提交。持久化应用先用已有快照和事件副本验证恢复后的版本与业务状态，再部署升级。从 0.3.x 升级涉及 MongoDB 事件页时，先按[存储说明](#选择存储)协调同流的读写进程。
 
-首次 LTS 发行是 `v0.4.2`。支持期从 2026-12-03 00:00 到 2027-12-03 00:00（UTC+8），共 12 个月。仓库维护者在此期间把修复发布到最新的 `v0.4.x` 补丁；各补丁共用同一到期日。到期后，使用者仍可按原标签取回源码，并从发行页查看后继支持线及迁移说明。[GitHub Releases](https://github.com/ChronoAIProject/chrono-kameo-es/releases)
-
-维护范围包括影响本库的安全问题、已记录行为的回归，以及写入确认、回放、快照、队列重投或投影版本比较中的正确性问题。新功能与需要业务修改代码或迁移数据的变更进入后续功能版本。报告普通故障时请附 0.4.x 标签、启用的 feature、后端版本、复现步骤及预期和实际结果。未公开的安全问题可直接私下提交给仓库维护者。[提交故障](https://github.com/ChronoAIProject/chrono-kameo-es/issues/new?template=bug.yml) · [私下报告安全问题](https://github.com/ChronoAIProject/chrono-kameo-es/security/advisories/new)
-
-1. 维护者在最新 0.4.x 上确认影响，用原故障验证修复，并按上方冻结范围检查兼容性。如果开发线已分叉，从最新 LTS 标签回补该修复。
-2. 核对候选与实际落地提交的登记检查。涉及存储或队列时，验证已有 0.4 数据的恢复及受影响的服务合同。将 Cargo 版本与新的 `v0.4.x` Git 标签对应，在正式发行说明中列出修复、验证结果和升级注意事项。
-3. 使用者把 Cargo.toml 中的 `tag` 改为目标补丁，运行 `cargo update -p chrono-kameo-es`，核对 Cargo.lock 的版本与 Git 提交并一同提交。持久化应用可用已有快照和事件副本验收恢复后的版本与业务状态，再部署升级。
+[提交故障](https://github.com/ChronoAIProject/chrono-kameo-es/issues/new?template=bug.yml)时请附版本标签、启用的 feature、后端版本、复现步骤和预期结果。未公开的安全问题请[私下报告](https://github.com/ChronoAIProject/chrono-kameo-es/security/advisories/new)。
 
 ### 路线图
 
 | 阶段 | 交付对象与工作 | 完成条件 |
 | --- | --- | --- |
 | v0.4.1 稳定基线 | 首次使用者获得无参演示，持久化使用者可按 Git 标签锁版。 | 无服务的演示显示版本 1。命名订单误配时失败。落地检查和四服务合同通过，Cargo 版本、标签、Release 指向同一版。 |
-| v0.4.2 起的 0.4.x LTS | 按长期维护政策回补修复。模板维护者可在升级依赖时复用现有 ReplayGuard 验收。 | 每个修复均以原故障验收。下游采用以实际锁定的提交和重启后仍拒绝重复断言的结果计。 |
 | v0.5.0 功能版 | 存储使用者可配置忙流检查点与 Redis 事件流容量。示例提供三节点订单恢复、赛事公开榜、实时播报与在线会话。 | Redis 达到上限时拒绝追加，安全清理后可继续写入和恢复。三节点验收核对故障恢复、跨节点广播和会话租约。 |
 | 业务事件字段演进 | 由需要升级的应用提供一份旧快照、旧事件和期望状态，先试现有 Serde 和 `Aggregate::apply`。 | 旧快照与新旧事件混合回放得到预期状态，重建投影与权威状态一致。如需新公开接口，先用该应用验证。 |
 | 1.0 决策 | 在实际采用方完成一次版本升级、一次恢复演练后复核公共接口和运维条件。 | 记录所用存储、升级前后状态及投影版本、恢复耗时；由采用方的恢复目标决定是否满足发布条件。 |
 
-后两个阶段按采用证据推进，版本与日期待定。仓库工具升级另由维护事项跟踪。[本次冻结与发布记录](https://github.com/ChronoAIProject/chrono-kameo-es/issues/27)
+后两个阶段按采用证据推进，版本与日期待定。仓库工具升级另由维护事项跟踪。[历史发布记录](https://github.com/ChronoAIProject/chrono-kameo-es/issues/27)
 
 ## 部署与验收
 
