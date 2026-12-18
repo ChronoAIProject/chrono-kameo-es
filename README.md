@@ -120,6 +120,47 @@ top spring 2
 
 同用 Redis，数据的寿命也随用途变化。`notice` 用 Pub/Sub 给在线订阅者发提示，发布回执给出匹配的订阅连接数，离线期间的消息会错过。`heartbeat` 用每赛季一个有序集合给会话续租，`online` 按 Redis 服务端时间统计尚未到期的会话。`pin-result` 则把本地选中的比赛放进账号的 Redis 清单，最多五场，最近一次添加后保留 24 小时。[观赛命令与故障行为](docs/realtime-audience.md)
 
+### AI 场景白名单
+
+**只允许与业务场景匹配的完整一行。** 没有匹配项就拒绝，指出不适用的组件。禁止跨行拼装、擅自扩表或用其他接口绕过。上面的数据位置示例和下面的能力介绍都不能增加允许项。
+
+| 场景 | 固定方案 | 结果与故障边界 |
+| --- | --- | --- |
+| 普通资料、表单、公开榜设置 | MongoDB 单文档按版本更新 | 旧版本冲突，结果未知时读回 |
+| 单独发布公开资料 | MongoCrud 源文档 + MongoProjection | 提交和可见分开确认，漏投从源重建 |
+| 终端选择赛季、无参订单演示 | 进程内 Actor | 退出清空 |
+| 书签、追赛清单 | 终端 Actor + Redis | Redis 确认后跨设备可用 |
+| 场务状态、在线租期 | Redis 短期状态 | 到期失效 |
+| 即时广播 | Redis Pub/Sub | 仅在线订阅者可收到 |
+| 三节点发货 | Kameo + MongoDB 持久事件和快照 | 按版本提交，换宿主可恢复 |
+| 正式计分 | Kameo + MongoDB 持久事件和贡献文档 | 赛果判重，缺失贡献可补投 |
+| 榜单查询 | MongoDB 贡献聚合，公开榜再读当前设置 | 只展示已投影积分 |
+| 榜单浏览统计 | 每节点有界内存队列 + MongoDB 日志 | 入队可返回，未刷写部分可能丢失 |
+| 赛果卡 | Redis 缓存 + MongoDB 已发布赛果 | 冷读或缓存失联时回源。终端 `card` 从 Viewer 取赛季 |
+| 订单 `submit`、`consume` | Kameo + MongoDB 持久日志 + Redis Streams 通知 | 提交版本与通知分开确认 |
+| 订单 `enqueue` | Redis Streams 命令流 | 只确认入队 |
+| 订单 `project-next` | Redis 通知 + MongoDB 日志和投影 | 投影达到通知版本后确认 |
+| 订单 `get` | MongoDB 只读投影 | 区分缺失、落后、可见 |
+| 订单 `reconcile` | 按每条流的 MongoDB 快照绑定恢复原日志，补写 MongoDB 投影 | 保留原绑定，不接受覆盖 |
+
+**订单选择器。** 上表中的订单命令须省略下列四个变量。仅 `ship` 和 `project` 可按下表选择。“省略”表示必须不设置。只有对应列适用时，省略才采用默认值。发货默认 `durable`，持久日志默认 `mongo`，快照固定 `mongo`，写回队列默认 `memory`。
+
+| 命令 | ORDER_WRITE_MODE | EVENT_STORE_PROVIDER | STATE_STORE_PROVIDER | WRITE_QUEUE_PROVIDER |
+| --- | --- | --- | --- | --- |
+| ship | memory | 省略 | 省略 | 省略 |
+| ship | durable | mongo | mongo | 省略 |
+| ship | durable | redis | mongo | 省略 |
+| ship | write_behind | mongo | mongo | memory |
+| ship | write_behind | mongo | mongo | redis |
+| ship | write_behind | mongo | mongo | kafka |
+| ship | write_behind | redis | mongo | memory |
+| ship | write_behind | redis | mongo | redis |
+| ship | write_behind | redis | mongo | kafka |
+| project | 省略 | mongo | mongo | 省略 |
+| project | 省略 | redis | mongo | 省略 |
+
+`kafka` 须启用同名 feature。`order` 用 [StorageScenario::resolve](src/providers.rs) 在连接前拒绝空串、未知和多余选择。连接地址不选择方案，可以共享。只给当次命令传选择器，避免后续查询继承写入配置。例如 `memory` 加 Redis 队列直接拒绝。Redis 作为命令流、写回队列或事件库时也不能互换角色。
+
 ### 按成功回执选事件写入路径
 
 `Entity` 有 9 种内置写入配置。纯内存占一种，持久化优先按事件库分两种，异步写回按三种队列与两种事件库分六种。所有内置持久配置都用 MongoDB 保存快照和事件库绑定。表头的 `mongo`、`redis` 是 `EVENT_STORE_PROVIDER` 的值，后三行的队列名是 `WRITE_QUEUE_PROVIDER` 的值。[存储选择](src/providers.rs) · [队列选择](src/queue/mod.rs)
@@ -196,10 +237,9 @@ cargo run --locked --example order -- project 42
 订单示例在 `ORDER_WRITE_MODE=write_behind` 时读取 `WRITE_QUEUE_PROVIDER`，默认值为 `memory`。以下命令分别将 Redis 或 Kafka 队列接到默认的 MongoDB 事件库。Redis 使用开启 AOF 和 noeviction 的 7.2+ 实例，可通过 `WRITE_QUEUE_REDIS_AOF_REPLICAS` 增加需刷盘的副本数。Kafka 的 topic 和专属分区须预先创建。
 
 ```sh
-export ORDER_WRITE_MODE=write_behind
-WRITE_QUEUE_PROVIDER=redis WRITE_QUEUE_REDIS_URL=redis://127.0.0.1:6379 \
+ORDER_WRITE_MODE=write_behind WRITE_QUEUE_PROVIDER=redis WRITE_QUEUE_REDIS_URL=redis://127.0.0.1:6379 \
   cargo run --locked --example order -- ship redis-42
-WRITE_QUEUE_PROVIDER=kafka WRITE_QUEUE_KAFKA_BROKERS=127.0.0.1:9092 \
+ORDER_WRITE_MODE=write_behind WRITE_QUEUE_PROVIDER=kafka WRITE_QUEUE_KAFKA_BROKERS=127.0.0.1:9092 \
   WRITE_QUEUE_KAFKA_TOPIC=orders WRITE_QUEUE_KAFKA_PARTITION=0 WRITE_QUEUE_KAFKA_GROUP=order-writes \
   cargo run --locked --features kafka --example order -- ship kafka-42
 ```
@@ -320,7 +360,6 @@ journal.project::<Order>(&target, "42", |order| json!({"shipped": order.shipped}
 
 ```sh
 export MONGODB_URI=mongodb://127.0.0.1:27017/orders_reconcile_demo
-export EVENT_STORE_PROVIDER=mongo ORDER_WRITE_MODE=durable
 cargo run --locked --example order -- ship first
 cargo run --locked --example order -- project first
 cargo run --locked --example order -- ship missed

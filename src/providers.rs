@@ -2,6 +2,27 @@ use super::*;
 use crate::recovery_policy::{event_provider, EventProvider};
 use std::num::NonZeroU32;
 
+impl StorageScenario {
+    /// Check the four mode and provider selectors before opening clients.
+    /// Only a write returns a mode. The journal and queue factories use the
+    /// same settings for connection details and backend-specific limits.
+    // verus-boundary fc71cd7308cc7cea4f9b30205b04b7146a6b596ecc59f128624b5a0e05de1f4e Pass the four selectors and compiled Kafka support to resolve_storage.
+    pub fn resolve(
+        self,
+        settings: &std::collections::HashMap<String, String>,
+    ) -> Result<Option<WriteMode>, &'static str> {
+        let get = |key: &str| settings.get(key).map(String::as_str);
+        crate::recovery_policy::resolve_storage(
+            self,
+            get("ORDER_WRITE_MODE"),
+            get("EVENT_STORE_PROVIDER"),
+            get("STATE_STORE_PROVIDER"),
+            get("WRITE_QUEUE_PROVIDER"),
+            cfg!(feature = "kafka"),
+        )
+    }
+}
+
 // verus-boundary 34adec14207334decb5b7973cf26ea7b25c4e98a36bdcccaac9dce607f644977 Parses the environment value as NonZeroU32 and reports capacity_allows_recovery failures.
 fn redis_event_max_entries(value: &str) -> StoreResult<NonZeroU32> {
     // Standalone checkpoints retain the latest event to verify a pending FIFO

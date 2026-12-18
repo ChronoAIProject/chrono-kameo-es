@@ -27,6 +27,7 @@ pub use redis::RedisStreamFull;
 mod tests;
 
 pub use recovery_policy::storage_policy::PAGE;
+pub use recovery_policy::{StorageScenario, WriteMode};
 pub type StoreResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
 #[derive(Debug, PartialEq, Eq, Clone, Serialize, Deserialize)]

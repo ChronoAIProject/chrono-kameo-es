@@ -43,7 +43,9 @@
         "The Rust contract suite covers cluster lookup, concurrent activation, invalid seeds and membership, single durable append under divergent membership, and recovery after loss of the host or MongoDB connection.",
         "The default order entry starts three live application processes without external services and each ships a separate volatile order. A named ship or project request routes its original order ID to one instance, and reconcile runs once per request. A named ship defaults to durable storage and reports missing configuration before accepting the order.",
         "One command API supports volatile memory, bounded ordered write-behind with explicit flush, and durable-first writes. The selection guide compares acknowledgement, loss, query and scaling contracts.",
-        "A bounded memory queue is the default for write-behind. Redis Streams and Kafka can independently queue pending events, resume before new commands, and confirm consumption after a durable journal write."
+        "A bounded memory queue is the default for write-behind. Redis Streams and Kafka can independently queue pending events, resume before new commands, and confirm consumption after a durable journal write.",
+        "The order CLI validates explicit mode, event store, snapshot store and queue selectors before opening clients or accepting work. Only ship selects a write plan. Memory takes no providers, durable (default) takes no queue, and write-behind takes memory (default), Redis or feature-enabled Kafka. Persistent plans use MongoDB snapshots and MongoDB (default) or Redis events. Project accepts only the two store selectors. Reconcile follows per-stream bindings. The demo, reconciliation and fixed CQRS commands take no selectors. Reject unsupported, empty or extra selectors without fallback.",
+        "Agents must use a complete approved row for the requested scenario in the README allowlist. Reject unlisted combinations. Never splice options across rows, silently downgrade or broaden the allowlist unasked."
       ]
     },
     {
@@ -172,6 +174,7 @@
   "example_acceptance": {
     "order": {
       "proof": [
+        "src/recovery_policy.rs",
         "examples/support/business_policy.rs",
         "examples/support/order.rs"
       ],

@@ -54,6 +54,105 @@ pub(crate) fn queue_provider(name: Option<&str>) -> Option<QueueProvider> {
     }
 }
 
+/// Built-in entity modes, after checking the complete set of provider selectors.
+#[cfg_attr(not(verus_keep_ghost), derive(Debug, Clone, Copy, PartialEq, Eq))]
+pub enum WriteMode {
+    Memory,
+    Durable,
+    WriteBehind,
+}
+
+/// Which storage choices the caller actually exposes for one operation.
+#[cfg_attr(not(verus_keep_ghost), derive(Debug, Clone, Copy, PartialEq, Eq))]
+pub enum StorageScenario {
+    /// Select an entity mode and its providers.
+    Write,
+    /// Read a journal without selecting a writer.
+    Journal,
+    /// Use a fixed path or a persisted binding, without overrides.
+    Fixed,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+    pub(crate) open spec fn journal_allowed(event: Option<&str>, state: Option<&str>) -> bool {
+        (event.is_none() || event.unwrap()@ == "mongo"@ || event.unwrap()@ == "redis"@)
+            && (state.is_none() || state.unwrap()@ == "mongo"@)
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    ensures
+        (result == Ok(None)) == (mode.is_none() && queue.is_none() && match scenario {
+            StorageScenario::Fixed => event.is_none() && state.is_none(),
+            StorageScenario::Journal => journal_allowed(event, state),
+            StorageScenario::Write => false,
+        }),
+        (result == Ok(Some(WriteMode::Memory))) == (scenario == StorageScenario::Write &&
+            mode.is_some() && mode.unwrap()@ == "memory"@ &&
+            event.is_none() && state.is_none() && queue.is_none()),
+        (result == Ok(Some(WriteMode::Durable))) == (scenario == StorageScenario::Write &&
+            (mode.is_none() || mode.unwrap()@ == "durable"@) &&
+            journal_allowed(event, state) && queue.is_none()),
+        (result == Ok(Some(WriteMode::WriteBehind))) == (scenario == StorageScenario::Write &&
+            mode.is_some() && mode.unwrap()@ == "write_behind"@ && journal_allowed(event, state) &&
+            (queue.is_none() || queue.unwrap()@ == "memory"@ || queue.unwrap()@ == "redis"@
+                || (kafka && queue.unwrap()@ == "kafka"@)))
+))]
+pub(crate) fn resolve_storage(
+    scenario: StorageScenario,
+    mode: Option<&str>,
+    event: Option<&str>,
+    state: Option<&str>,
+    queue: Option<&str>,
+    kafka: bool,
+) -> Result<Option<WriteMode>, &'static str> {
+    let selected = mode.unwrap_or("durable");
+    match scenario {
+        StorageScenario::Fixed => return match (mode, event, state, queue) {
+            (None, None, None, None) => Ok(None),
+            _ => Err("fixed storage takes no ORDER_WRITE_MODE, EVENT_STORE_PROVIDER, STATE_STORE_PROVIDER or WRITE_QUEUE_PROVIDER"),
+        },
+        StorageScenario::Write if selected == "memory" => return match (event, state, queue) {
+            (None, None, None) => Ok(Some(WriteMode::Memory)),
+            _ => Err("memory mode takes no EVENT_STORE_PROVIDER, STATE_STORE_PROVIDER or WRITE_QUEUE_PROVIDER"),
+        },
+        StorageScenario::Write | StorageScenario::Journal => {}
+    }
+    if !matches!(
+        event_provider(event),
+        Some(EventProvider::Mongo | EventProvider::Redis)
+    ) {
+        return Err("EVENT_STORE_PROVIDER must be mongo or redis");
+    }
+    if !matches!(event_provider(state), Some(EventProvider::Mongo)) {
+        return Err("STATE_STORE_PROVIDER must be mongo");
+    }
+    if let StorageScenario::Journal = scenario {
+        return match (mode, queue) {
+            (None, None) => Ok(None),
+            _ => Err("journal reads take no ORDER_WRITE_MODE or WRITE_QUEUE_PROVIDER"),
+        };
+    }
+    if selected == "durable" {
+        return match queue {
+            None => Ok(Some(WriteMode::Durable)),
+            Some(_) => Err("WRITE_QUEUE_PROVIDER requires ORDER_WRITE_MODE=write_behind"),
+        };
+    }
+    if selected == "write_behind" {
+        return match queue_provider(queue) {
+            Some(QueueProvider::Memory | QueueProvider::Redis) => Ok(Some(WriteMode::WriteBehind)),
+            Some(QueueProvider::Kafka) if kafka => Ok(Some(WriteMode::WriteBehind)),
+            Some(QueueProvider::Kafka) => {
+                Err("enable the kafka Cargo feature to use the Kafka queue")
+            }
+            None => Err("WRITE_QUEUE_PROVIDER must be memory, redis or kafka"),
+        };
+    }
+    Err("ORDER_WRITE_MODE must be memory, durable or write_behind")
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(limit =>
     ensures
         limit.is_some() == (overhead as int + stream_bytes as int <= document_limit as int),
