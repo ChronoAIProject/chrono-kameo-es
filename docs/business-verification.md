@@ -10,6 +10,8 @@ Cargo 和 Verus 编译同一份 Rust 业务实现。普通构建调用生产函�
 
 ## 常驻消费与恢复
 
+普通 [CRUD 投影](crud.md) 使用同一业务证明根。生产函数 `valid_crud_id`、`is_deleted`、`crud_write`、`crud_receipt` 证明非空 ID、删除识别、允许的版本范围、单步递增及创建与修改回执的区别。读路径复用 `query_result`，写目标复用 `revision_predicate`。MongoDB 的条件更新、版本类型、写入确认、游标读取、Serde 编解码与调用方字段选择由[服务用例](../src/crud_tests.rs)核对。公开字段的业务含义和全部写者遵守协议由应用保证。
+
 订单 CQRS 验收 4 至 6 使用 [状态决策](../src/storage_policy.rs) 的 `can_receive`、`retry_pending`、`reclaim_script`、`acknowledge_processed` 限制并发与重投，验证认领脚本字节，要求处理成功才能确认。Redis 命令的执行、网络断连、阻塞等待与停止后的排空由 [消费组测试](../src/messaging.rs) 验证。消息可被重新投递，宿主负责判重。独立的 [容量与保留演练](stream-retention.md) 记录内存和 AOF 范围，只有显式指定空白隔离实例时才运行容量不足的分支。
 
 [订单决策](../examples/support/business_policy.rs) 的 `shipment_notice` 验证已确认版本，`count_projection`、`reconciled_orders` 和 `recovery_limit` 限定批次计数及上限。真实 MongoDB 的快照恢复、并发补投与失败收据见 [故障验收](../examples/order/cqrs_tests.rs)。[端到端验收](../examples/order/service_tests.rs) 在同一进程按订单记录请求、持久提交回执和查询成功时刻。独立消费项目、只读角色和版本安装属于 [发行验收](https://github.com/ChronoAIProject/chrono-kameo-es/issues/105)，下游部署需由采用方核实。

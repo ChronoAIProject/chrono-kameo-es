@@ -36,6 +36,27 @@
       ]
     },
     {
+      "id": "chrono-kameo-es/mongodb-crud-projections",
+      "title": "Publish and rebuild versioned MongoDB profiles from ordinary CRUD writes",
+      "behavior": "A Rust service uses MongoCrud to commit a profile or deletion without an actor or event stream. It publishes selected fields separately through ProjectionStore. Readers need access only to the public MongoDB collection.",
+      "acceptance": [
+        "An expected revision of zero creates a live record at revision one only for a new ID. At most one writer can advance a given revision. Stale writes return Conflict. Recreating a deleted record requires its current revision.",
+        "An empty ID, a negative or exhausted expected revision, or deletion at revision zero returns an error without changing the source.",
+        "A committed revision remains available if publication fails. Projecting a missing or behind source fails. Otherwise project publishes the latest source revision and returns it.",
+        "Source and view documents contain only _id, revision and state. The view stores only the selected fields in a live state and no profile data after deletion. Minimum-revision reads distinguish missing, behind and ready. MongoProjection::get::<Published<Public>> exposes a ready value as live or deleted. Malformed documents return errors.",
+        "A bounded-memory rebuild repairs missed changes without repeating writes. It counts all scanned records including deletions, stops on error and can be rerun after repair or interruption. Duplicate, late and concurrent publications cannot roll back a newer view or undo a newer deletion.",
+        "Strict Verus proofs cover production decisions in src/storage_policy.rs. Rust tests in src/crud_tests.rs exercise concurrent writes, publication failures, recovery and corrupt data against isolated MongoDB. Existing order projections remain compatible.",
+        "The complete no_run rustdoc example compiles. docs/crud.md explains how to run it, distinguish commit from visibility, recover and repeat a scan after concurrent writes. A fixed-size workload verifies counts and content and reports throughput, P50/P95 commit-to-visible latency and rebuild time with the local environment, costs and limitations.",
+        "Delivery evidence links the review, required checks on the pull request and checks on the resulting main revision."
+      ],
+      "evidence": [
+        "https://github.com/ChronoAIProject/chrono-kameo-es/issues/108",
+        "https://github.com/ChronoAIProject/chrono-kameo-es/issues/109",
+        "https://github.com/ChronoAIProject/chrono-kameo-es/issues/110",
+        "https://github.com/ChronoAIProject/chrono-kameo-es/issues/111"
+      ]
+    },
+    {
       "id": "chrono-kameo-es/order-cqrs",
       "title": "Ship orders and query their versioned summaries without a web framework",
       "behavior": "Kameo applies synchronous and Redis Streams shipment requests to the same durable MongoDB journal. An independent consumer projects committed revisions and readers query only the summary collection.",
@@ -203,6 +224,7 @@
       "examples/order_cluster/tournament.rs",
       "examples/order_cluster/venue.rs",
       "examples/order_cluster/watchlist.rs",
+      "src/crud.rs",
       "src/entity.rs",
       "src/journal.rs",
       "src/lib.rs",
@@ -223,6 +245,7 @@
       "examples/order/service_tests.rs",
       "examples/order_cluster/regressions.rs",
       "examples/order_cluster/regressions/mongo_link.rs",
+      "src/crud_tests.rs",
       "src/modes_tests.rs",
       "src/queue/tests.rs",
       "src/retention_tests.rs",

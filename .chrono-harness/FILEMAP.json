@@ -766,6 +766,17 @@
       }
     },
     {
+      "path": "docs/crud.md",
+      "owner": "host",
+      "surface": "documentation",
+      "cost": "unmeasured",
+      "edges": [],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
       "path": "docs/order-acceptance.md",
       "owner": "host",
       "surface": "documentation",
@@ -1373,6 +1384,50 @@
       }
     },
     {
+      "path": "src/crud.rs",
+      "owner": "kameo",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "compile",
+          "to": "file:src/lib.rs"
+        },
+        {
+          "kind": "compile",
+          "to": "file:src/crud_tests.rs"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:kameo-tests"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "src/crud_tests.rs",
+      "owner": "kameo-tests",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "compile",
+          "to": "file:src/lib.rs"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:kameo-tests"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
       "path": "src/entity.rs",
       "owner": "kameo",
       "surface": "product",
@@ -1474,6 +1529,14 @@
       "surface": "product",
       "cost": "unmeasured",
       "edges": [
+        {
+          "kind": "compile",
+          "to": "file:src/crud.rs"
+        },
+        {
+          "kind": "compile",
+          "to": "file:src/crud_tests.rs"
+        },
         {
           "kind": "test-execution",
           "to": "test:kameo-tests"
@@ -1607,6 +1670,10 @@
       "surface": "product",
       "cost": "unmeasured",
       "edges": [
+        {
+          "kind": "compile",
+          "to": "file:src/crud.rs"
+        },
         {
           "kind": "test-execution",
           "to": "test:kameo-tests"

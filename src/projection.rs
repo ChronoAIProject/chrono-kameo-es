@@ -36,8 +36,8 @@ impl MongoProjection {
     }
 }
 
-// verus-boundary 5e12b49d7f809e89628fa8f6bf6d7d6a2aaafa12112ec896cd3086f5b9219f3f Extracts BSON metadata, checks projection_id and advances, and passes the Serde outcome to query_result.
-fn decode_query<T: DeserializeOwned>(
+// verus-boundary 9dd6f76beb8072c6e17df350b30a5c1c98f77f46a896f135f652783b64db07b9 Extracts BSON metadata, checks projection_id and advances, and passes the Serde outcome to query_result.
+pub(crate) fn decode_query<T: DeserializeOwned>(
     id: &str,
     min_revision: i64,
     row: Option<Document>,
@@ -61,7 +61,7 @@ fn decode_query<T: DeserializeOwned>(
 
 #[async_trait]
 impl ProjectionStore for MongoProjection {
-    // verus-boundary 3ca7755a1d6e3b4ae4f2c6b64727d87d4deb9d89539eec38c1782190b1d583ea Serializes application JSON to BSON and sends the guarded MongoDB projection update.
+    // verus-boundary 90f7d6b286a2b5bfdc5ffb0fc0197bf4082f2017c1230c6225a2d2e27b85d165 Execute the revision predicate and BSON type guard in the same atomic MongoDB replacement.
     async fn put(&self, id: &str, revision: i64, fields: Value) -> StoreResult<()> {
         let mut row = bson::serialize_to_document(&fields)?;
         row.insert("_id", id);
@@ -70,9 +70,14 @@ impl ProjectionStore for MongoProjection {
             revision,
             doc! {"$ifNull":["$revision",0]}.into(),
         );
-        let replace = doc! {"$replaceWith":{"$cond":[
-            newer, {"$literal":row}, "$$ROOT"
-        ]}};
+        // No default: a corrupt version must fail the update, never mask a deletion.
+        let valid = doc! {"$or":[
+            {"$eq":[{"$type":"$revision"},"missing"]},
+            {"$and":[{"$eq":[{"$type":"$revision"},"long"]},{"$gt":["$revision",0]}]}
+        ]};
+        let replace = doc! {"$replaceWith":{"$switch":{"branches":[
+            {"case":valid,"then":{"$cond":[newer, {"$literal":row}, "$$ROOT"]}}
+        ]}}};
         self.0
             .update_one(doc! {"_id":id}, vec![replace])
             .upsert(true)
