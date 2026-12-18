@@ -60,5 +60,11 @@ rust_contracts: true
 strict_host_adapters:
     verus_macro_crate: verus_builtin_macros
 tool_install_channels: pinned
-tool_versions: {}
+tool_versions:
+    chrono-ci: v0.1.43
+    chrono-host-release: v0.2.2
+    chrono-instructions: v0.1.23
+    chrono-judge-registration: v0.1.57
+    chrono-judge-workflow: v0.1.19
+    chrono-pr: v0.2.2
 worktree_maintenance: false

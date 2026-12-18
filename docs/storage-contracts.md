@@ -1,5 +1,19 @@
 # Library file registry
 
+## 数据库约束与一致性
+
+所有环境禁止引入数据库事务。禁止通过原始命令、依赖、封装或配置绕过。允许单文档原子更新、版本比较、幂等重试及可重建投影。源写入成功不保证其他文档或其他系统同时可见。多个字段必须共同生效时，优先放在同一源文档内。
+
+| 环境需要的结果 | 应用如何选择 | 失败时如何处理 |
+| --- | --- | --- |
+| 开发或演示允许读到上次发布的数据 | 使用环境提供的集合与已确认写入，投影查询传最低版本 0 | 缺失时回源或提示尚未发布 |
+| 本次修改必须可见 | 保存提交版本 v，按 v 读取源或查询投影 | Missing 或 Behind 时回源、补投或报告未就绪 |
+| 需要副本多数确认 | 在支持的环境配置主节点读取、majority 读写确认，仍核对所需版本 | 未收到确认时保留未知，核实源状态，不自动降级 |
+
+开发者通过 MongoDB 客户端和集合参数配置 CRUD 的读写保证，通过读接口选择可见版本。现有事件日志和队列的持久性承诺仍有效。环境选择不能打开事务，也不产生跨文档一致快照。
+
+仓库的全目标 Clippy 检查使用 [禁用清单](../clippy.toml) 拒绝已登记的驱动事务方法。原始命令和依赖内部行为仍需逐项审查。引入新驱动前，检查默认事务行为并补充可识别的禁用方法。
+
 | Owner | Files | Inputs, consumers and operation |
 | --- | --- | --- |
 | Event sourcing | `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `src/lib.rs`, `src/journal.rs`, `src/entity.rs`, `src/write_behind.rs`, `src/providers.rs`, `src/mongo.rs`, `src/redis.rs` | Applications submit commands for a named stream. Durable commands stage the fold and publish state after the append is confirmed. The journal restores, snapshots and optionally trims covered events. |

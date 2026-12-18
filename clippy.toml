@@ -1,0 +1,8 @@
+# Repository-wide policy in spec/catalog.json. Single-operation CAS remains allowed.
+disallowed-methods = [
+    { path = "mongodb::ClientSession::start_transaction", reason = "Database transactions are prohibited in all environments" },
+    { path = "mongodb::ClientSession::commit_transaction", reason = "Database transactions are prohibited in all environments" },
+    { path = "mongodb::ClientSession::abort_transaction", reason = "Database transactions are prohibited in all environments" },
+    { path = "redis::transaction", reason = "Redis transactions are prohibited in all environments" },
+    { path = "redis::Pipeline::atomic", reason = "This enables MULTI/EXEC, which is prohibited" },
+]

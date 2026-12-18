@@ -712,6 +712,22 @@
       }
     },
     {
+      "path": "clippy.toml",
+      "owner": "kameo",
+      "surface": "judge-policy",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:kameo-tests"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
       "path": "README.md",
       "owner": "host",
       "surface": "documentation",
