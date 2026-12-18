@@ -1,6 +1,6 @@
 # 从普通 MongoDB 资料生成公开读模型
 
-只需取几个字段时，直接使用 MongoDB 的查询投影。需要给只读服务一份单独的公开数据时，可以使用 [MongoCrud 源码中的完整 Rust 示例](../src/crud.rs)。沿用应用中的 MongoDB Client。该接口随本次源码提供，旧标签 v0.6.0 不含此模块。
+只需取几个字段时，直接使用 MongoDB 的查询投影。需要给只读服务一份单独的公开数据时，按[安装说明](../README.md#执行一条命令)选择 v0.7.0，参照 [MongoCrud 源码中的完整 Rust 示例](../src/crud.rs)复用应用中的 MongoDB Client。旧标签 v0.6.0 不含此模块。
 
 ## 运行与核对
 

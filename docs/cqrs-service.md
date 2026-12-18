@@ -1,6 +1,6 @@
 # 把订单 CQRS 接入服务
 
-应用可以使用 summer-rs，也可以是普通 Rust 进程。v0.5.1 只适合验证旧日志升级。需要 `RedisStream`、版本查询和常驻消费时，按 [安装说明](../README.md) 选择 v0.6.0，并将 Cargo.lock 中的完整提交与发行标签核对。Kameo 由应用直接依赖。
+应用可以使用 summer-rs，也可以是普通 Rust 进程。v0.5.1 只适合验证旧日志升级。需要 `RedisStream`、版本查询和常驻消费时，按[安装说明](../README.md#执行一条命令)选择 v0.7.0，并将 Cargo.lock 中的完整提交与发行标签核对。Kameo 由应用直接依赖。
 
 ## 四步接入
 
