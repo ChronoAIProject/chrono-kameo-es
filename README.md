@@ -137,7 +137,8 @@ top spring 2
 | 榜单查询 | MongoDB 贡献聚合，公开榜再读当前设置 | 只展示已投影积分 |
 | 榜单浏览统计 | 每节点有界内存队列 + MongoDB 日志 | 入队可返回，未刷写部分可能丢失 |
 | 赛果卡 | Redis 缓存 + MongoDB 已发布赛果 | 冷读或缓存失联时回源。终端 `card` 从 Viewer 取赛季 |
-| 订单 `submit`、`consume` | Kameo + MongoDB 持久日志 + Redis Streams 通知 | 提交版本与通知分开确认 |
+| 订单 `submit` | Kameo + MongoDB 持久日志 + Redis Streams 通知 | 提交版本与通知分开确认 |
+| 订单 `consume` | Redis 命令流 + Kameo + MongoDB 持久日志 + Redis 通知流 | 确认提交并发布通知后才确认命令 |
 | 订单 `enqueue` | Redis Streams 命令流 | 只确认入队 |
 | 订单 `project-next` | Redis 通知 + MongoDB 日志和投影 | 投影达到通知版本后确认 |
 | 订单 `get` | MongoDB 只读投影 | 区分缺失、落后、可见 |

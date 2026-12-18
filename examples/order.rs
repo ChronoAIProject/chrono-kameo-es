@@ -190,22 +190,25 @@ fn order_bindings(db: &Database) -> mongodb::Collection<Document> {
     db.collection_with_options("stateSnapshots", options)
 }
 
-// verus-boundary 8efca4577cf06ab70e43e7a4d84c0121f5bffbc1a00c197c4b5affba762c0871 Read the bound provider's head and the matching summary before replaying a missing or behind order.
+// verus-boundary e29c33114ccdaf8823bcaca4c58f83c60b77a29941b290f815285d5451d19506 Read the bound provider's head and the matching summary before replaying a missing or behind order.
 async fn reconcile_order(
     db: &Database,
     view: &MongoProjection,
-    settings: &mut HashMap<String, String>,
+    redis_settings: &impl Fn() -> StoreResult<HashMap<String, String>>,
     stream: &str,
     binding: &Document,
 ) -> StoreResult<ProjectionOutcome> {
     let id = stream
         .strip_prefix(ORDER_STREAMS.start)
         .ok_or("invalid order stream binding")?;
-    settings.insert(
-        "EVENT_STORE_PROVIDER".into(),
-        binding.get_str("eventStore")?.into(),
-    );
-    let journal = Journal(providers(db, stream, settings)?);
+    let provider = binding.get_str("eventStore")?;
+    let mut settings = if provider == "redis" {
+        redis_settings()?
+    } else {
+        HashMap::new()
+    };
+    settings.insert("EVENT_STORE_PROVIDER".into(), provider.into());
+    let journal = Journal(providers(db, stream, &settings)?);
     let head = journal.0.events.head().await?;
     if !business_policy::check_order_head(head)? {
         return Ok(ProjectionOutcome::Empty);
@@ -222,11 +225,11 @@ async fn reconcile_order(
 }
 
 /// The position is the full binding key, including a failed order. Restart a new round from None.
-// verus-boundary 8c1ae79929821b31e3e9e8a49b9de15742a315ea85dd97edef433d786f57191b Limit the MongoDB range scan and account for each attempted order using count_projection.
+// verus-boundary af950ac862468b841db871bf79eda9f70c9c32153abdce52254547ec1b276a3d Limit the MongoDB range scan and account for each attempted order using count_projection.
 async fn reconcile_batch(
     db: &Database,
     view: &MongoProjection,
-    settings: &HashMap<String, String>,
+    settings: &impl Fn() -> StoreResult<HashMap<String, String>>,
     after: Option<&str>,
     limit: NonZeroU32,
 ) -> StoreResult<ReconcileBatch> {
@@ -242,12 +245,11 @@ async fn reconcile_batch(
         .limit(i64::from(limit.get()))
         .batch_size(limit.get())
         .await?;
-    let mut settings = settings.clone();
     let mut batch = ReconcileBatch::default();
     while cursor.advance().await? {
         let binding = cursor.deserialize_current()?;
         let stream = binding.get_str("_id")?;
-        let outcome = match reconcile_order(db, view, &mut settings, stream, &binding).await {
+        let outcome = match reconcile_order(db, view, settings, stream, &binding).await {
             Ok(outcome) => outcome,
             Err(error) => {
                 batch
@@ -264,11 +266,11 @@ async fn reconcile_batch(
 
 /// Run once at host startup or explicit recovery, independent of Redis deliveries.
 /// New or changed orders behind the scan position are covered by the next round.
-// verus-boundary 140c16bed3e3878810b413aa972f2457f4277c00a1e0f1e855ce365cc07f2f35 Fix the round budget from MongoDB and hand off each bounded report before continuing.
+// verus-boundary a19268d96dd812e3ebc0b188ec0a4d143ecd96f09be1b67a5118a51c5623deac Fix the round budget from MongoDB and hand off each bounded report before continuing.
 async fn recover_on_start(
     db: &Database,
     view: &MongoProjection,
-    settings: &HashMap<String, String>,
+    settings: &impl Fn() -> StoreResult<HashMap<String, String>>,
     limit: NonZeroU32,
     mut report: impl FnMut(&ReconcileBatch),
 ) -> StoreResult<usize> {
@@ -297,8 +299,11 @@ async fn recover_on_start(
     }
 }
 
-// verus-boundary 006d028689cfd650139f32f370974f5ad3459ab7a043f15da727add10db869db Open the summary index once and report recovery batches on stderr while preserving CLI totals.
-async fn reconcile(db: &Database, settings: &HashMap<String, String>) -> StoreResult<usize> {
+// verus-boundary 947095a35d6f256f2eb698f5b2937143ab5591b7339ecbd405bacfc78fe27692 Open the summary index once and report recovery batches on stderr while preserving CLI totals.
+async fn reconcile(
+    db: &Database,
+    settings: &impl Fn() -> StoreResult<HashMap<String, String>>,
+) -> StoreResult<usize> {
     let view = order_projection(db).await?;
     recover_on_start(db, &view, settings, NonZeroU32::new(64).unwrap(), |batch| {
         eprintln!("reconcile {:?} last={:?}", batch.counts, batch.last_stream);
@@ -312,7 +317,7 @@ impl Request {
         self.execute_from(|key| std::env::var_os(key)).await
     }
 
-    // verus-boundary 1587a7beb3f0ef24c1ebc8a1d14e0a05cf37bd583357765bb875aefc94dd6ac6 Decode selected order settings and dispatch after resolving the request.
+    // verus-boundary 57984baea450e3dac418f0b0e2dbe98b17eb5d28a39235722749ec2ca1eba0ed Decode selected order settings and dispatch after resolving the request.
     async fn execute_from(
         self,
         read: impl Fn(&str) -> Option<std::ffi::OsString>,
@@ -339,15 +344,19 @@ impl Request {
             ],
         )?;
         let mode = storage_scenario(&self).resolve(&settings)?;
-        if matches!(self, Self::Reconcile)
-            || settings
-                .get("EVENT_STORE_PROVIDER")
-                .is_some_and(|s| s == "redis")
-        {
+        let redis_settings = || {
+            let mut redis = HashMap::new();
             load(
-                &mut settings,
+                &mut redis,
                 &["REDIS_URL", "REDIS_AOF_REPLICAS", "REDIS_EVENT_MAX_ENTRIES"],
             )?;
+            Ok(redis)
+        };
+        if settings
+            .get("EVENT_STORE_PROVIDER")
+            .is_some_and(|s| s == "redis")
+        {
+            settings.extend(redis_settings()?);
         } else if matches!(
             self,
             Self::Submit(_) | Self::Enqueue(_) | Self::Consume | Self::ProjectNext
@@ -389,7 +398,7 @@ impl Request {
                 println!("Projected revision {revision}");
             }
             Self::Reconcile => {
-                let count = reconcile(&database().await?, settings).await?;
+                let count = reconcile(&database().await?, &redis_settings).await?;
                 println!("Reconciled {count} orders");
             }
             Self::Get(id, min) => match cqrs::get(&database().await?, &id, min).await? {
@@ -648,7 +657,9 @@ mod tests {
         assert_eq!(view.0.count_documents(doc! {}).await?, 0);
         db.run_command(doc! {"collMod":"orderSummary", "validator":{"_id":"first"}})
             .await?;
-        let failure = reconcile(db, mongo_settings).await.unwrap_err();
+        let failure = reconcile(db, &|| Ok(mongo_settings.clone()))
+            .await
+            .unwrap_err();
         assert!(failure.to_string().contains(redis_id));
         let expected = doc! {"_id":"first", "revision":3_i64, "shipped":true};
         assert_eq!(view.0.find_one(doc! {}).await?, Some(expected.clone()));
@@ -656,11 +667,11 @@ mod tests {
 
         db.run_command(doc! {"collMod":"orderSummary", "validator":{}})
             .await?;
-        assert_eq!(reconcile(db, mongo_settings).await?, 2);
+        assert_eq!(reconcile(db, &|| Ok(mongo_settings.clone())).await?, 2);
         // Simulate a delayed worker publishing a revision it recovered earlier.
         view.put("first", 2, json!({"shipped": false})).await?;
         assert_eq!(view.0.find_one(doc! {"_id":"first"}).await?, Some(expected));
-        assert_eq!(reconcile(db, redis_settings).await?, 2);
+        assert_eq!(reconcile(db, &|| Ok(redis_settings.clone())).await?, 2);
         assert_eq!(
             view.0.find_one(doc! {"_id":redis_id}).await?,
             Some(doc! {"_id":redis_id, "revision":3_i64, "shipped":true})

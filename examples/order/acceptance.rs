@@ -162,7 +162,10 @@ async fn check_persistent(db: &Database, mode: &str) -> StoreResult<()> {
     );
     for _ in 0..2 {
         let started = Instant::now();
-        assert_eq!(reconcile(db, &settings).await?, ORDERS);
+        assert_eq!(
+            reconcile(db, &|| panic!("Mongo-only recovery read Redis settings")).await?,
+            ORDERS
+        );
         println!(
             "reconcile mode={mode} orders={ORDERS} wall_us={}",
             started.elapsed().as_micros()
