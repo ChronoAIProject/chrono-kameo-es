@@ -6,6 +6,8 @@
 
 [统计策略](../examples/statistics/policy.rs)中的 `activity` 证明一次更新只保留已命中窗口或加入本次活跃日所属窗口。独立的 `add` 证明非负整数精确相加，超出 u64 时返回空值。作用域仅限单步。名单唯一性来自 BTreeMap，固定八天由反序列化数组约束。[示例](../examples/statistics.rs)的 MongoDB 读取、版本与删除处理、字段选择、逐卡遍历和最终输出由[行为测试](../examples/statistics/tests.rs)核对，源卡历史、稳定名单及停写前提见[运行说明](../README.md#从商户公开资料生成八天的统计图表数据)。
 
+[按日模式](../examples/statistics/daily.rs)复用同一证明根。`record` 证明同号同额保持原值，同号异额拒绝，新流水精确相加且合计不超过 BSON 有符号整数上限。`ordered` 校验日期区间方向。日期解析依赖 BSON，版本竞争和补投遵循 MongoCrud 与 MongoProjection 合同。`recover_daily` 核对提交后漏投、重开、冲突、闰日和空投影恢复。`measure_daily_scope` 通过驱动事件核对普通处理的每条命令和日期键，另行核对重建处理的日期总数。
+
 ## 证明如何接入应用
 
 Cargo 和 Verus 编译同一份 Rust 业务实现。普通构建调用生产函数，验证构建通过 `verus_spec` 增加前置条件、后置条件和循环不变式。例如内存队列入队成功后，新序列必须等于旧序列在尾部追加该记录。失败时整条序列必须保持原值。证明对象包括泛型队列中的任意记录以及所有可表示的容量。[证明根](../business_verification.rs) · [队列源码](../src/queue/mod.rs) · [函数契约](../src/storage_policy.rs)

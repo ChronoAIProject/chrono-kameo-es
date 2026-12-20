@@ -166,9 +166,11 @@
       "acceptance": [
         "Report daily sales and refunds in cents, current regions and distinct active merchants for both complete seven-day windows. Keep private fields out.",
         "Refuse incomplete rosters. Rebuilding missed publications and replaying stale or duplicate cards preserve the complete report.",
-        "Verify fixed-size source and view growth and measure full reads and rebuilds."
+        "Verify fixed-size source and view growth and measure full reads and rebuilds.",
+        "For ongoing daily totals, commit one UTC day's source and publish only its total. Replaying a day and receipt ID repairs lag without double counting. Reject a conflicting amount.",
+        "Read arbitrary inclusive day ranges with zeros for inactive days. Detect missing or stale publications. Verify restart, explicit rebuild and actual MongoDB command scope at different history lengths."
       ],
-      "evidence": ["https://github.com/ChronoAIProject/chrono-kameo-es/issues/122"]
+      "evidence": ["https://github.com/ChronoAIProject/chrono-kameo-es/issues/122", "https://github.com/ChronoAIProject/chrono-kameo-es/issues/127"]
     },
     {
       "id": "chrono-kameo-es/all-example-acceptance",
@@ -185,9 +187,9 @@
   "example_acceptance": {
     "statistics": {
       "proof": ["examples/statistics/policy.rs"],
-      "growth": ["tests::measure_reports"],
-      "load": ["tests::measure_reports"],
-      "recovery": ["tests::recover_complete_report"]
+      "growth": ["tests::measure_reports", "tests::measure_daily_scope"],
+      "load": ["tests::measure_reports", "tests::measure_daily_scope"],
+      "recovery": ["tests::recover_complete_report", "tests::recover_daily"]
     },
     "order": {
       "proof": [
@@ -239,6 +241,7 @@
   "rust_sources": {
     "external_adapters": [
       "examples/statistics.rs",
+      "examples/statistics/daily.rs",
       "examples/order.rs",
       "examples/order/cqrs.rs",
       "examples/order/instances.rs",

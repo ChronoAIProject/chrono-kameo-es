@@ -1,3 +1,5 @@
+#[path = "statistics/daily.rs"]
+mod daily;
 #[path = "statistics/policy.rs"]
 mod policy;
 #[cfg(test)]
@@ -146,13 +148,18 @@ async fn exercise(db: &Database) -> StoreResult<Report> {
     report(&view, &roster).await
 }
 
-// verus-boundary 96e11d9d227a6bafdb614493d8de26bfc9a403514c3fb7a607fb23a69c192cad Open the configured demonstration database and print the recovered report as JSON.
+// verus-boundary a8a01f71f20178f6048754393bf974b34bca2b4949fdbdc1498d32a773e5e35d Dispatch CLI arguments to the daily commands or print the original MongoDB report.
 #[tokio::main]
 async fn main() -> StoreResult<()> {
     let db = Client::with_uri_str(std::env::var("MONGODB_URI")?)
         .await?
         .default_database()
         .ok_or("include a demonstration database name")?;
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    if !args.is_empty() {
+        println!("{}", daily::run(&db, &args).await?);
+        return Ok(());
+    }
     let result = exercise(&db).await?;
     println!(
         "{}",
