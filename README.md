@@ -16,6 +16,27 @@ cargo run --locked --example order
 
 通过输出中的三个 PID 识别实例，每个实例都会报告接受版本 1。进程退出后，各自的内存订单随之释放。要保留一笔具名订单，请设置带数据库名的 `MONGODB_URI`，再运行 `cargo run --locked --example order -- ship 42`。一组内的 `ship` 和 `project` 都按订单 ID 选一个实例处理；`reconcile` 由一个实例扫描整个数据库。每次运行都等待这次创建的三个进程结束。[写入路径和恢复条件](#写入索引与扩容选型表)
 
+## 从商户公开资料生成八天的统计图表数据
+
+给 `MONGODB_URI` 指定使用简单二进制排序的专用演示数据库，运行以下命令。每次运行保留一对带随机后缀的 `merchants_` 和 `public_` 集合，各四条文档。请用演示数据，销售和退款数字会公开。
+
+```sh
+MONGODB_URI=mongodb://127.0.0.1:27017/stats_demo cargo run --locked --example statistics
+```
+
+[演练](examples/statistics.rs)用 MongoCrud 发布四张虚构商户卡。Alice 从东区迁到西区，补录第 3 天的退款。演练刻意漏发这次修改，先查到旧版本，再从源资料重建。只读端按名单逐张读取达到最低版本的公开卡。名单内缺卡、落后、已删除、天数不足或读取出错时不会返回完整报表。
+
+| JSON 字段 | 读图方法和预期结果 |
+| --- | --- |
+| `report.sales_cents` | 从 `first_day_utc`（2026-01-01）起连续八个 UTC 自然日，首日 12,600 分，第八日 800 分，其余为 0。 |
+| `report.refunds_cents` | 第三日退款 4,000 分，保留首日原销售额。 |
+| `report.regions` | 当前东区 1 家、西区 3 家。迁移不会产生第二张卡。 |
+| `report.active_merchants` | 按 `window_ends_utc` 对齐。1 至 7 日计 Alice、Bob、Dan，2 至 8 日计 Alice、Cara。销售或退款为正即活跃，同一窗口每家只算一次。 |
+
+这份报表只覆盖固定名单。源资料保留八个明确的日值，零表示没有活动。名单来自已确认的写入，写入停止后才核对。并发修改下各卡可能来自不同时刻，不能据此认定获得全库快照。源卡丢掉的历史也无法靠补投恢复。每次读取按商户数线性增加数据库往返，内存保存名单、地区汇总和当前卡。
+
+用 `TEST_MONGODB_URI` 指向允许创建临时库的专用 MongoDB，运行 `cargo test --locked --example statistics -- --include-ignored --nocapture`。[服务测试](examples/statistics/tests.rs)用 64 张源卡重建空集合，核对 64 张公开卡，预热一次后串行读取整表 20 次，逐次核对内容。macOS arm64、Rust 1.97 debug、本机 MongoDB 8.0.23 单机的一次测量中，按最近秩计算的读取 P50 为 9.194 ms、P95 为 10.600 ms，重建为 82.501 ms。计时包含驱动往返，排除建源、结果核对和清理。该小样本只用于本地对照。
+
 ## 一场赛事跑通五种存储场景
 
 使用 Rust 1.97 和一个新的 MongoDB 演示数据库运行以下命令。启动器拉起 east、west、north 三个应用进程，它们共同处理同一届赛事。看每行开头的节点名可以分辨哪台机器接收了命令。下表的五项是 `tournament` 演练验证的业务决定。[完整存储选型表](#写入索引与扩容选型表)
@@ -409,7 +430,7 @@ mongosh --quiet "$MONGODB_URI" --eval 'EJSON.stringify(db.orderSummary.find().so
 
 API 副本共享权威存储，负载均衡后可水平扩展。对每条流的读侧写入可分配到不同 worker，部署平台可以按 CPU 或队列积压扩缩容。单个热点流的写入吞吐仍受顺序约束，数据库、连接池和分片需要另外规划。库本身不会创建集群资源。
 
-Cargo 当前发布两个示例入口。每个示例都在 SPEC 的 `example_acceptance` 中逐项登记生产证明、增长评估、压力负载和故障恢复合同。新增示例必须启用 Cargo 测试入口并补齐四项。服务 CI 将登记与 Cargo 的实际示例清单、已编译测试名及 FILEMAP 证明入口核对，再运行含真实服务的测试。仓库检查运行固定的 Verus 证明。[订单各模式与实测](docs/order-acceptance.md) · [三节点运行与增长边界](docs/realtime-audience.md) · [计分负载](docs/cluster-benchmarks.md) · [证明范围](docs/business-verification.md)
+Cargo 当前发布三个示例入口。每个示例都在 SPEC 的 `example_acceptance` 中逐项登记生产证明、增长评估、压力负载和故障恢复合同。新增示例必须启用 Cargo 测试入口并补齐四项。服务 CI 将登记与 Cargo 的实际示例清单、已编译测试名及 FILEMAP 证明入口核对，再运行含真实服务的测试。仓库检查运行固定的 Verus 证明。[订单各模式与实测](docs/order-acceptance.md) · [三节点运行与增长边界](docs/realtime-audience.md) · [计分负载](docs/cluster-benchmarks.md) · [证明范围](docs/business-verification.md)
 
 以仓库固定的 Rust 工具链运行 `cargo fmt --check` 和 `cargo clippy --all-targets --all-features --locked -- -D warnings`。设置 `TEST_MONGODB_URI`、`TEST_REDIS_URL`、`TEST_ELASTICSEARCH_URL` 和 `TEST_KAFKA_BROKERS` 后，运行以下命令。订单进程测试通过 `TEST_ORDER_EXE` 启动刚刚构建的示例。使用自定义 Cargo 目标目录时，将该路径改为实际构建位置。
 

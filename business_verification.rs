@@ -18,3 +18,5 @@ mod ranking_policy;
 mod lease_policy;
 #[path = "examples/order_cluster/watchlist_policy.rs"]
 mod watchlist_policy;
+#[path = "examples/statistics/policy.rs"]
+mod statistics_policy;

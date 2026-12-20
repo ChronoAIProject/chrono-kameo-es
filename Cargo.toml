@@ -46,3 +46,7 @@ test = true
 [[example]]
 name = "order_cluster"
 test = true
+
+[[example]]
+name = "statistics"
+test = true
