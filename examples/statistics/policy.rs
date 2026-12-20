@@ -23,3 +23,32 @@ pub fn activity(seen: [bool; 2], day: usize, sales: u32, refunds: u32) -> [bool;
 pub fn add(total: u64, value: u32) -> Option<u64> {
     total.checked_add(u64::from(value))
 }
+
+/// A BSON integer must fit in i64. A duplicate can repair a missed publication.
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures
+        r.is_some() == (previous == Some(cents) || (previous.is_none() && total + cents <= i64::MAX)),
+        r matches Some((next, fresh)) ==> fresh == previous.is_none()
+            && next == (if fresh { total + cents } else { total as int })
+))]
+pub fn record(previous: Option<u32>, total: u64, cents: u32) -> Option<(u64, bool)> {
+    match previous {
+        Some(old) if old == cents => Some((total, false)),
+        Some(_) => None,
+        None => {
+            let next = add(total, cents)?;
+            if next > i64::MAX as u64 {
+                None
+            } else {
+                Some((next, true))
+            }
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures r == (first <= last)
+))]
+pub fn ordered(first: i64, last: i64) -> bool {
+    first <= last
+}

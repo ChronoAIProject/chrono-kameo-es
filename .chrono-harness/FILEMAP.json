@@ -1334,6 +1334,14 @@
       "verification": {"role": "data", "roots": []}
     },
     {
+      "path": "examples/statistics/daily.rs",
+      "owner": "kameo",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [{"kind": "test-execution", "to": "test:kameo-tests"}],
+      "verification": {"role": "data", "roots": []}
+    },
+    {
       "path": "examples/statistics/policy.rs",
       "owner": "kameo",
       "surface": "product",

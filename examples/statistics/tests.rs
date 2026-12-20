@@ -1,6 +1,136 @@
 use super::*;
 
 #[test]
+fn utc_dates_and_receipts() {
+    assert!(daily::midnight("2025-02-29").is_err());
+    assert_eq!(
+        daily::midnight("2024-03-01").unwrap() - daily::midnight("2024-02-29").unwrap(),
+        86_400_000
+    );
+    assert_eq!(policy::record(None, 10, 5), Some((15, true)));
+    assert_eq!(policy::record(Some(5), 10, 5), Some((10, false)));
+    assert_eq!(policy::record(Some(4), 10, 5), None);
+    assert_eq!(policy::record(None, i64::MAX as u64, 1), None);
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_MONGODB_URI"]
+async fn recover_daily() -> StoreResult<()> {
+    let db = Client::with_uri_str(std::env::var("TEST_MONGODB_URI")?)
+        .await?
+        .database(&format!("daily_{}", ObjectId::new()));
+    let first = "2024-02-28";
+    let last = "2024-03-01";
+    let writer = daily::Ledger::new(&db);
+    // Stop after committing a new day but before publishing it.
+    assert_eq!(writer.commit(first, 1, 45).await?, (1, true));
+    drop(writer);
+    let restarted = daily::Ledger::new(&db);
+    assert!(restarted.range(first, last).await.is_err());
+    assert_eq!(restarted.record(first, 1, 45).await?, (1, false));
+    assert!(restarted.record(first, 1, 46).await.is_err());
+    assert_eq!(restarted.commit(first, 2, 5).await?, (2, true));
+    assert!(restarted.range(first, first).await.is_err());
+    assert_eq!(restarted.record(last, 1, 7).await?, (1, true));
+    assert_eq!(restarted.rebuild().await?, 2);
+    let expected = BTreeMap::from([
+        (first.to_owned(), 50),
+        ("2024-02-29".into(), 0),
+        (last.to_owned(), 7),
+    ]);
+    assert_eq!(restarted.range(first, last).await?, expected);
+    assert!(restarted.range(last, first).await.is_err());
+    let public = db.collection::<mongodb::bson::Document>("daily_totals");
+    let raw = public
+        .find_one(mongodb::bson::doc! {"_id":first})
+        .await?
+        .unwrap();
+    assert_eq!(raw.get_document("state")?.get_i64("data")?, 50);
+    public.drop().await?;
+    assert_eq!(restarted.rebuild().await?, 2);
+    assert_eq!(restarted.range(first, last).await?, expected);
+    db.drop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_MONGODB_URI"]
+async fn measure_daily_scope() -> StoreResult<()> {
+    use mongodb::{
+        bson::{doc, Document},
+        event::{command::CommandEvent, EventHandler},
+        options::ClientOptions,
+    };
+    use std::{
+        sync::{Arc, Mutex},
+        time::Instant,
+    };
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let trace = calls.clone();
+    let mut options = ClientOptions::parse(std::env::var("TEST_MONGODB_URI")?).await?;
+    options.command_event_handler = Some(EventHandler::callback(move |event| {
+        if let CommandEvent::Started(event) = event {
+            trace
+                .lock()
+                .unwrap()
+                .push((event.command_name, event.command));
+        }
+    }));
+    let client = Client::with_options(options)?;
+    for history in [1, 100] {
+        let db = client.database(&format!("daily_{}", ObjectId::new()));
+        let ledger = daily::Ledger::new(&db);
+        for year in 1900..1900 + history {
+            ledger.record(&format!("{year}-01-01"), 1, 1).await?;
+        }
+        let today = "2026-01-01";
+        for receipt in 1..=2 {
+            calls.lock().unwrap().clear();
+            let start = Instant::now();
+            let result = ledger.record(today, receipt, 25).await?;
+            let elapsed = start.elapsed();
+            let commands = std::mem::take(&mut *calls.lock().unwrap());
+            assert_eq!(result, (i64::from(receipt), true));
+            assert_eq!(commands.len(), 4, "{commands:?}");
+            for ((name, command), (op, collection)) in commands.iter().zip([
+                ("find", "daily_receipts"),
+                ("update", "daily_receipts"),
+                ("find", "daily_receipts"),
+                ("update", "daily_totals"),
+            ]) {
+                assert_eq!(name, op);
+                assert_eq!(command.get_str(op)?, collection);
+                let filter = if op == "find" {
+                    command.get_document("filter")?
+                } else {
+                    let updates = command.get_array("updates")?;
+                    assert_eq!(updates.len(), 1);
+                    updates[0].as_document().unwrap().get_document("q")?
+                };
+                assert_eq!(filter.get_str("_id")?, today);
+            }
+            println!(
+                "history={history} receipt={receipt} commands={} elapsed_us={}",
+                commands.len(),
+                elapsed.as_micros()
+            );
+        }
+        assert_eq!(ledger.range(today, today).await?[today], 50);
+        for name in ["daily_receipts", "daily_totals"] {
+            assert_eq!(
+                db.collection::<Document>(name)
+                    .count_documents(doc! {})
+                    .await?,
+                history as u64 + 1
+            );
+        }
+        assert_eq!(ledger.rebuild().await?, history as u64 + 1);
+        db.drop().await?;
+    }
+    Ok(())
+}
+
+#[test]
 fn activity_counts_one_merchant_per_window() {
     for (day, sales, refunds, expected) in [
         (0, 100, 0, [true, false]),

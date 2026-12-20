@@ -37,6 +37,26 @@ MONGODB_URI=mongodb://127.0.0.1:27017/stats_demo cargo run --locked --example st
 
 用 `TEST_MONGODB_URI` 指向允许创建临时库的专用 MongoDB，运行 `cargo test --locked --example statistics -- --include-ignored --nocapture`。[服务测试](examples/statistics/tests.rs)用 64 张源卡重建空集合，核对 64 张公开卡，预热一次后串行读取整表 20 次，逐次核对内容。macOS arm64、Rust 1.97 debug、本机 MongoDB 8.0.23 单机的一次测量中，按最近秩计算的读取 P50 为 9.194 ms、P95 为 10.600 ms，重建为 82.501 ms。计时包含驱动往返，排除建源、结果核对和清理。该小样本只用于本地对照。
 
+### 按日追加销售额
+
+需要持续记账时，用同一个 `statistics` 示例的[按日模式](examples/statistics/daily.rs)。下面每次调用都重新打开同一个专用演示库。日期为 UTC 的 `YYYY-MM-DD`，后两个参数是当日流水号和金额（分），均为非负 32 位整数。
+
+```sh
+export MONGODB_URI=mongodb://127.0.0.1:27017/daily_stats_demo
+cargo run --locked --example statistics -- record 2024-02-28 1 45
+cargo run --locked --example statistics -- record 2024-02-28 2 5
+cargo run --locked --example statistics -- record 2024-02-28 2 5
+cargo run --locked --example statistics -- record 2024-03-01 1 7
+cargo run --locked --example statistics -- range 2024-02-28 2024-03-01
+cargo run --locked --example statistics -- rebuild
+```
+
+首次写入创建当天的版本 1，第二笔将合计改成 50。第三次输出 `added=false` 和版本 2，同号改金额会失败。新一天可以复用流水号。查询包含两端，依次得到 50、0、7。2 月 29 日没有源记录，查询时补零，无需写入空日。重建报告处理了两个有记录的日期。
+
+每个专用库对应一本账。写者通过 MongoCrud 按日期比较版本，在 `daily_receipts` 同一文档提交合计和去重明细，再用 MongoProjection 向 `daily_totals` 发布合计。成功回执给出已提交的源版本。竞争冲突、写入结果未知或两步之间中断时，原样重送可补投，已提交的流水不会重复计入。若多日漏投或重建空投影，停写后运行 `rebuild` 扫描全部源日。保留源集合，丢失源数据无法靠合计恢复流水。
+
+查询服务需要源和投影的读取权限。按请求日期逐日核对最低版本，缺投或落后会报错，结果只公开日期与合计。并发下各日可能来自不同时刻。普通追加只访问指定日，成本随当天流水数增加，单日源文档须小于 MongoDB 的 16 MiB 限制。适合小规模日报。用上节测试命令查看 `measure_daily_scope` 的实际命令数和耗时。
+
 ## 一场赛事跑通五种存储场景
 
 使用 Rust 1.97 和一个新的 MongoDB 演示数据库运行以下命令。启动器拉起 east、west、north 三个应用进程，它们共同处理同一届赛事。看每行开头的节点名可以分辨哪台机器接收了命令。下表的五项是 `tournament` 演练验证的业务决定。[完整存储选型表](#写入索引与扩容选型表)
