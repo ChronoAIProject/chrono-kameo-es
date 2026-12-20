@@ -2,6 +2,10 @@
 
 维护者修改命令、恢复或示例中的业务判断时，可以从下表找到生产入口、Verus 检查的性质，以及负责验证外部行为的测试。验收编号按 SPEC 中各项 `acceptance` 的顺序，从 1 开始。[需求目录](../spec/catalog.json) · [实施路线图](https://github.com/ChronoAIProject/chrono-kameo-es/issues/65)
 
+## 商户公开资料统计
+
+[统计策略](../examples/statistics/policy.rs)中的 `activity` 证明一次更新只保留已命中窗口或加入本次活跃日所属窗口。独立的 `add` 证明非负整数精确相加，超出 u64 时返回空值。作用域仅限单步。名单唯一性来自 BTreeMap，固定八天由反序列化数组约束。[示例](../examples/statistics.rs)的 MongoDB 读取、版本与删除处理、字段选择、逐卡遍历和最终输出由[行为测试](../examples/statistics/tests.rs)核对，源卡历史、稳定名单及停写前提见[运行说明](../README.md#从商户公开资料生成八天的统计图表数据)。
+
 ## 证明如何接入应用
 
 Cargo 和 Verus 编译同一份 Rust 业务实现。普通构建调用生产函数，验证构建通过 `verus_spec` 增加前置条件、后置条件和循环不变式。例如内存队列入队成功后，新序列必须等于旧序列在尾部追加该记录。失败时整条序列必须保持原值。证明对象包括泛型队列中的任意记录以及所有可表示的容量。[证明根](../business_verification.rs) · [队列源码](../src/queue/mod.rs) · [函数契约](../src/storage_policy.rs)

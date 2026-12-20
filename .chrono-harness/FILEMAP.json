@@ -1326,6 +1326,33 @@
       }
     },
     {
+      "path": "examples/statistics.rs",
+      "owner": "kameo",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [{"kind": "test-execution", "to": "test:kameo-tests"}],
+      "verification": {"role": "data", "roots": []}
+    },
+    {
+      "path": "examples/statistics/policy.rs",
+      "owner": "kameo",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [{"kind": "test-execution", "to": "test:kameo-tests"}],
+      "verification": {
+        "role": "program",
+        "roots": [{"path": "business_verification.rs", "operation": "verify.business"}]
+      }
+    },
+    {
+      "path": "examples/statistics/tests.rs",
+      "owner": "kameo-tests",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [{"kind": "test-execution", "to": "test:kameo-tests"}],
+      "verification": {"role": "data", "roots": []}
+    },
+    {
       "path": "examples/support/order.rs",
       "owner": "kameo",
       "surface": "product",

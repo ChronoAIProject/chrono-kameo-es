@@ -160,6 +160,17 @@
       ]
     },
     {
+      "id": "chrono-kameo-es/statistics-demo",
+      "title": "Report eight days of public merchant activity",
+      "behavior": "A fixed roster of synthetic merchant profiles publishes public cards through MongoCrud and MongoProjection.",
+      "acceptance": [
+        "Report daily sales and refunds in cents, current regions and distinct active merchants for both complete seven-day windows. Keep private fields out.",
+        "Refuse incomplete rosters. Rebuilding missed publications and replaying stale or duplicate cards preserve the complete report.",
+        "Verify fixed-size source and view growth and measure full reads and rebuilds."
+      ],
+      "evidence": ["https://github.com/ChronoAIProject/chrono-kameo-es/issues/122"]
+    },
+    {
       "id": "chrono-kameo-es/all-example-acceptance",
       "title": "Exercise every Cargo example before delivery",
       "behavior": "Each example registers production Verus proof inputs, a repeatable growth assessment, a measured workload and a fault/recovery contract. Verify the formal model and run the service contracts on the candidate and on main.",
@@ -172,6 +183,12 @@
   ],
   "deliveries": [],
   "example_acceptance": {
+    "statistics": {
+      "proof": ["examples/statistics/policy.rs"],
+      "growth": ["tests::measure_reports"],
+      "load": ["tests::measure_reports"],
+      "recovery": ["tests::recover_complete_report"]
+    },
     "order": {
       "proof": [
         "src/recovery_policy.rs",
@@ -221,6 +238,7 @@
   },
   "rust_sources": {
     "external_adapters": [
+      "examples/statistics.rs",
       "examples/order.rs",
       "examples/order/cqrs.rs",
       "examples/order/instances.rs",
@@ -253,6 +271,7 @@
       "src/write_behind.rs"
     ],
     "tests": [
+      "examples/statistics/tests.rs",
       ".chrono-harness/ci/host_adapters.rs",
       "examples/order/acceptance.rs",
       "examples/order/cqrs_tests.rs",
