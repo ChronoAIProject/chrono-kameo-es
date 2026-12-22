@@ -24,6 +24,29 @@
 | Adoption | `README.md`, `examples/order.rs`, `examples/order/instances.rs`, `examples/order_cluster.rs`, `examples/order_cluster/demo.rs`, `examples/order_cluster/leaderboard.rs`, `examples/order_cluster/tournament.rs`, `examples/order_cluster/network.rs`, `examples/support/order.rs`, `spec/catalog.json` | Developers select CRUD or event sourcing, run a Kameo command, and rebuild the order query index from MongoDB stream bindings and the corresponding event stores. |
 | Validation | `src/tests.rs`, `src/modes_tests.rs`, `examples/order_cluster/regressions.rs`, `examples/order_cluster/regressions/mongo_link.rs`, `.github/workflows/library.yml` | The Rust contract suite uses real MongoDB, AOF Redis, Kafka and Elasticsearch services. Run the commands in the README. CI startup and storage costs have not been measured. |
 
+## 事件库绑定和历史保留
+
+首次对空订单执行 `project ID` 仍报错，不写订单摘要，也不占用事件库。之后可以按白名单在首次发货时选择事件库。若早先的写者已绑定同一 ID，即使还没有事件，改用另一事件库也会报错。不要直接删除零版本绑定，写者可能已准备提交。
+
+```text
+[投影] --> load_for_projection 读取快照集合
+              | 未绑定 --> 日志头为 0 才能按空流处理，否则报错
+              | 绑定冲突或数据损坏 --> 返回错误
+              + 绑定匹配 --> 从快照版本检查日志，没有快照则从 0 开始
+                             | 低于要求 --> 留下通知等待重投
+                             + 满足要求且有事件 --> 按版本写入投影
+
+[写者或检查点] --> load_for_write 按流 ID 原子绑定或校验
+                         | 冲突 --> 失败
+                         + 成功 --> 共用快照恢复和日志回放
+```
+
+读取快照不修改绑定。回放 Redis 日志仍须满足 AOF 持久确认要求。并发清理产生缺口时，只能用覆盖缺口的更新快照恢复。
+
+如果投影先读到未绑定，随后读到非空日志，先按原配置重试，以涵盖并发首次写入。若确认绑定缺失，例如曾直接向事件库追加记录，请暂停该流写入，核实原事件库和日志头，用原库调用 `Journal::restore` 并核对恢复版本，再重投。来源未确认时保留原记录和通知。不同事件库可能各自拥有版本 1，投影不能仅凭版本选定来源。
+
+例如订单示例默认保留日志。若显式启用裁剪，版本 2 的持久快照加版本 3 的事件可以恢复当前状态，并重建从状态得到的订单摘要。单凭这份快照无法还原已清理的版本 1 事件。需要逐条审计或按历史重算时，请保留完整日志和备份。
+
 ## 三进程订单命令
 
 `order` 启动三个独立进程，在全部就绪后派发工作。默认演示为每个实例创建独立的内存订单。带 ID 的命令把原始 ID 交给选中的一个实例，因此一次 `ship` 只打开一条订单流，一次 `project` 只投影指定订单。整库的 `reconcile` 只派发一次。执行具名命令时，其余实例等待本次派发结束。应用对调用者报告命令错误，启动器负责回收本次启动的进程。

@@ -3,18 +3,19 @@ use crate::recovery_policy::{event_provider, EventProvider};
 use std::num::NonZeroU32;
 
 impl StorageScenario {
-    /// Check the four mode and provider selectors before opening clients.
-    /// Only a write returns a mode. The journal and queue factories use the
-    /// same settings for connection details and backend-specific limits.
-    // verus-boundary fc71cd7308cc7cea4f9b30205b04b7146a6b596ecc59f128624b5a0e05de1f4e Pass the four selectors and compiled Kafka support to resolve_storage.
+    /// Check the application's write mode and the three provider selectors
+    /// before opening clients. Pass `None` only when the mode was omitted.
+    /// Only a write returns a mode. The factories reuse the provider settings.
+    // verus-boundary 34ba754fb602e6669f45eee1eb191918994972d8a71a0ca1c4c916cc80c542a2 Pass the four selectors and compiled Kafka support to resolve_storage.
     pub fn resolve(
         self,
+        mode: Option<&str>,
         settings: &std::collections::HashMap<String, String>,
     ) -> Result<Option<WriteMode>, &'static str> {
         let get = |key: &str| settings.get(key).map(String::as_str);
         crate::recovery_policy::resolve_storage(
             self,
-            get("ORDER_WRITE_MODE"),
+            mode,
             get("EVENT_STORE_PROVIDER"),
             get("STATE_STORE_PROVIDER"),
             get("WRITE_QUEUE_PROVIDER"),
@@ -79,6 +80,21 @@ pub fn providers(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn application_selects_the_mode_independently_of_provider_settings() {
+        let settings = std::collections::HashMap::new();
+        let scenario = StorageScenario::Write;
+        assert_eq!(
+            scenario.resolve(Some("memory"), &settings),
+            Ok(Some(WriteMode::Memory))
+        );
+        assert_eq!(
+            scenario.resolve(None, &settings),
+            Ok(Some(WriteMode::Durable))
+        );
+        assert!(scenario.resolve(Some(""), &settings).is_err());
+    }
 
     #[test]
     fn event_capacity_accepts_limits_that_leave_room_for_recovery() {

@@ -105,9 +105,33 @@ pub trait EventStore: Send + Sync {
     }
 }
 
+/// A missing provider binding is different from an established stream with
+/// no saved snapshot. Only the latter can safely replay a nonempty log.
+pub enum ProjectionSource {
+    Unbound,
+    Bound(Option<Record>),
+}
+
 #[async_trait]
 pub trait StateStore: Send + Sync {
+    /// Read a snapshot without claiming an unbound stream. Reject an existing
+    /// binding to a different provider, even if no snapshot has been saved.
     async fn load(&self) -> StoreResult<Option<Record>>;
+
+    /// Stores with one fixed provider are always bound. Wrappers around
+    /// stores that select a provider must forward this and `load_for_write`.
+    // verus-boundary ce1a8d27378d8bbfef0e0ff99e3725dbb3d9308d796d3f54df1594620feb544e The default store has a fixed provider and delegates snapshot retrieval to load.
+    async fn load_for_projection(&self) -> StoreResult<ProjectionSource> {
+        self.load().await.map(ProjectionSource::Bound)
+    }
+
+    /// Claim the configured event store before restoring a writer or checkpointer.
+    /// Stores without a separate provider binding only need to implement `load`.
+    // verus-boundary 10314f147781e7f9f23f08c29c41d5af473708f08988653bf00f1cebb43ee0c6 Forward to the snapshot reader for stores without a provider binding.
+    async fn load_for_write(&self) -> StoreResult<Option<Record>> {
+        self.load().await
+    }
+
     /// Success confirms a durable snapshot at this revision or a newer one.
     async fn save(&self, snapshot: &Record) -> StoreResult<()>;
 }

@@ -508,6 +508,97 @@ async fn durable_idle_does_not_prune_past_its_confirmed_revision() -> StoreResul
 }
 
 #[tokio::test]
+#[ignore = "requires TEST_MONGODB_URI"]
+async fn unbound_events_cannot_publish_before_provider_recovery() -> StoreResult<()> {
+    let client = mongodb::Client::with_uri_str(std::env::var("TEST_MONGODB_URI")?).await?;
+    let db = client.database(&format!("test_orphan_{}", ObjectId::new()));
+    let journal = Journal::mongo(&db, "raw")?;
+    let view = projection::MongoProjection(db.collection("view"));
+    // A raw append can leave a log with no provider binding.
+    assert!(journal.0.events.append(0, "7").await?);
+    let select = |value: &Counter| serde_json::json!({"count":value.0});
+    let result = journal.project::<Counter>(&view, "raw", select).await;
+    assert!(result
+        .unwrap_err()
+        .to_string()
+        .contains("unbound nonempty stream"));
+    assert_eq!(view.0.count_documents(doc! {}).await?, 0);
+    assert_eq!(
+        db.collection::<mongodb::bson::Document>("stateSnapshots")
+            .count_documents(doc! {})
+            .await?,
+        0
+    );
+
+    let (current, _) = journal.restore::<Counter>().await?;
+    assert_eq!((current.revision, current.state.0), (1, 7));
+    assert_eq!(
+        journal
+            .project_at_least::<Counter>(&view, "raw", 1, select)
+            .await?,
+        1
+    );
+    assert_eq!(view.0.count_documents(doc! {"count": 7}).await?, 1);
+    db.drop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_MONGODB_URI and TEST_REDIS_URL"]
+async fn first_writers_exclusively_bind_even_before_an_event_exists() -> StoreResult<()> {
+    let client = mongodb::Client::with_uri_str(std::env::var("TEST_MONGODB_URI")?).await?;
+    let db = client.database(&format!("test_bind_{}", ObjectId::new()));
+    let settings = std::collections::HashMap::from([
+        ("EVENT_STORE_PROVIDER".into(), "redis".into()),
+        ("REDIS_URL".into(), std::env::var("TEST_REDIS_URL")?),
+    ]);
+    let mongo = Journal::mongo(&db, "race")?;
+    let redis = Journal(providers(&db, "race", &settings)?);
+    let snapshots = db.collection::<mongodb::bson::Document>("stateSnapshots");
+    let view = projection::MongoProjection(db.collection("view"));
+    assert!(mongo.0.states.load().await?.is_none());
+    assert!(redis.0.states.load().await?.is_none());
+    assert_eq!(snapshots.count_documents(doc! {}).await?, 0);
+
+    let (left, right) = tokio::join!(mongo.restore::<Counter>(), redis.restore::<Counter>());
+    let (writer, other, mut current) = match (left, right) {
+        (Ok((state, _)), Err(_)) => (&mongo, &redis, state),
+        (Err(_), Ok((state, _))) => (&redis, &mongo, state),
+        _ => panic!("exactly one backend must claim the empty stream"),
+    };
+    assert_eq!(current.revision, 0);
+    let mismatch = other
+        .project::<Counter>(&view, "race", |_| unreachable!())
+        .await
+        .unwrap_err();
+    assert!(mismatch.to_string().contains("already bound"));
+    assert!(other.restore::<Counter>().await.is_err());
+    assert_eq!(other.0.events.head().await?, 0);
+    assert!(writer.commit(&mut current, 7).await?);
+    assert_eq!(writer.restore::<Counter>().await?.0.state.0, 7);
+    assert_eq!(snapshots.count_documents(doc! {}).await?, 1);
+
+    snapshots
+        .insert_one(doc! {"_id": "broken", "revision": 0_i64})
+        .await?;
+    let broken = Journal::mongo(&db, "broken")?;
+    assert!(broken
+        .project::<Counter>(&view, "broken", |_| unreachable!())
+        .await
+        .is_err());
+    assert_eq!(view.0.count_documents(doc! {}).await?, 0);
+    let mut conn = ::redis::Client::open(settings["REDIS_URL"].as_str())?
+        .get_multiplexed_async_connection()
+        .await?;
+    ::redis::cmd("DEL")
+        .arg(format!("chrono:events:v1:{}:race", db.name()))
+        .query_async::<()>(&mut conn)
+        .await?;
+    db.drop().await?;
+    Ok(())
+}
+
+#[tokio::test]
 #[ignore = "requires TEST_MONGODB_URI and TEST_REDIS_URL"]
 async fn both_event_stores_recover_prune_and_keep_expected_versions() {
     let mongo = mongodb::Client::with_uri_str(std::env::var("TEST_MONGODB_URI").unwrap())
@@ -534,13 +625,13 @@ async fn both_event_stores_recover_prune_and_keep_expected_versions() {
             watermark
         );
         assert!(!journal.checkpoint::<Counter>(false).await.unwrap());
-        assert!(!journal
-            .0
-            .events
-            .read(0, watermark)
-            .await
-            .unwrap()
-            .is_empty());
+        assert_eq!(
+            journal.0.events.read(0, watermark).await.unwrap().first(),
+            Some(&Record {
+                revision: 1,
+                payload: "1".into(),
+            })
+        );
 
         assert!(journal.commit(&mut state, 2).await.unwrap());
         db.run_command(

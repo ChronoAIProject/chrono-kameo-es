@@ -482,11 +482,24 @@ pub(crate) fn archive_prune(through: i64, last: i64) -> (i64, bool) {
 
 pub const PAGE: usize = 256;
 
-#[cfg_attr(verus_keep_ghost, verus_spec(bound =>
-    ensures bound == (stored@ == expected@)
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    ensures
+        (result == Ok::<bool, &str>(true)) == (stored@ == expected@ && revision > 0),
+        (result == Ok::<bool, &str>(false)) == (stored@ == expected@ && revision == 0),
+        result.is_err() == (stored@ != expected@ || revision < 0)
 ))]
-pub(crate) fn bound_to_store(stored: &str, expected: &str) -> bool {
-    stored == expected
+pub(crate) fn snapshot_has_payload(
+    stored: &str,
+    expected: &str,
+    revision: i64,
+) -> Result<bool, &'static str> {
+    if stored != expected {
+        Err("stream already bound to another event store")
+    } else if revision < 0 {
+        Err("invalid snapshot revision")
+    } else {
+        Ok(revision > 0)
+    }
 }
 
 /// Legacy buckets cover revisions (bucket * PAGE, (bucket + 1) * PAGE].
@@ -565,6 +578,17 @@ verus! {
 #[cfg_attr(verus_keep_ghost, verus_spec(valid => ensures valid == (minimum >= 0)))]
 pub(crate) fn valid_minimum(minimum: i64) -> bool {
     minimum >= 0
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    ensures result.is_ok() == (head == 0)
+))]
+pub(crate) fn check_unbound_head(head: i64) -> Result<(), &'static str> {
+    if head == 0 {
+        Ok(())
+    } else {
+        Err("unbound nonempty stream: confirm the original provider and restore before projecting")
+    }
 }
 
 pub(crate) enum ProjectionAction {
