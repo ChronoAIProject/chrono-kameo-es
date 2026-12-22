@@ -1,6 +1,8 @@
 use super::*;
 use crate::recovery_policy::command_policy::{self, Checkpoint, DurableSnapshot, PageStep};
-use crate::recovery_policy::storage_policy::{projection_action, valid_minimum, ProjectionAction};
+use crate::recovery_policy::storage_policy::{
+    check_unbound_head, projection_action, valid_minimum, ProjectionAction,
+};
 use serde::de::DeserializeOwned;
 use std::fmt;
 
@@ -77,7 +79,7 @@ impl Journal {
     /// Project the latest recoverable state only if it covers the requested revision.
     /// On error leave the notification unacknowledged. Zero allows an empty stream.
     /// Snapshot reads validate existing provider bindings without creating one.
-    // verus-boundary 6b63a2aeefe3b9ddda650c0209b582a4d8429d3a44210f2a71f471564e9e97e2 Restores the stream and invokes the selector and projection store only for projection_action's Put outcome.
+    // verus-boundary 052ca18d1b651f60d15820e063dede7552aa8eea27fa052daa2fb13e88908c32 Restores the stream and invokes the selector and projection store only for projection_action's Put outcome.
     pub async fn project_at_least<A: Aggregate>(
         &self,
         target: &dyn projection::ProjectionStore,
@@ -88,8 +90,13 @@ impl Journal {
         if !valid_minimum(min_revision) {
             return Err("negative projection revision".into());
         }
-        let snapshot = self.0.states.load().await?;
-        let (current, _) = self.restore_from::<A>(snapshot).await?;
+        let current = match self.0.states.load_for_projection().await? {
+            ProjectionSource::Bound(snapshot) => self.restore_from::<A>(snapshot).await?.0,
+            ProjectionSource::Unbound => {
+                check_unbound_head(self.0.events.head().await?)?;
+                Versioned::default()
+            }
+        };
         match projection_action(current.revision, min_revision) {
             ProjectionAction::Behind => {
                 return Err(format!(

@@ -292,7 +292,9 @@ ORDER_WRITE_MODE=write_behind WRITE_QUEUE_PROVIDER=kafka WRITE_QUEUE_KAFKA_BROKE
 
 **从 v0.7.0 迁移 Rust 调用。** 原来的 `scenario.resolve(&settings)` 改为 `scenario.resolve(mode.as_deref(), &settings)`。应用从自己的配置中取出 `mode: Option<String>`，缺省传 `None`，空字符串会被拒绝。订单 CLI 仍读 `ORDER_WRITE_MODE`。事件库、快照和队列选择仍从 `settings` 读取。
 
-**首次绑定。** `Journal::restore` 为后续写入准备状态，即使流为空也会绑定事件库。检查点维护也要求绑定。直接调用 `commit` 前先用同一个日志的 `restore` 取得状态。投影通过 `project` 或 `project_at_least` 读取已有绑定，空流不会因此被绑定。已有的零版本绑定仍然有效。自定义 `StateStore` 的 `load` 应只读快照，需要认领事件库的实现把该动作放在 `load_for_write` 中。[绑定与裁剪示例](docs/storage-contracts.md#事件库绑定和历史保留)
+**首次绑定。** `Journal::restore` 为后续写入准备状态，即使流为空也会绑定事件库。检查点维护也要求绑定。直接调用 `commit` 前先用同一个日志的 `restore` 取得状态。投影通过 `project` 或 `project_at_least` 读取已有绑定，空流不会因此被绑定。已有的零版本绑定仍然有效。对已有事件却没有绑定的流，先核实原事件库，再用该库的 `restore` 恢复，之后才能投影。[绑定与裁剪示例](docs/storage-contracts.md#事件库绑定和历史保留)
+
+自定义 `StateStore` 的 `load` 应只读快照。固定后端可使用默认方法。需要认领事件库的实现把该动作放在 `load_for_write` 中，并在 `load_for_projection` 中区分未绑定和已绑定但没有快照。包装这类存储时需同时转发这两个方法。
 
 MongoDB EventStore 的单条载荷上限由 `mongo_event_max_payload_bytes(stream)` 给出。按序列化后的 UTF-8 字节计数，例如 JSON 字符串的引号和转义也计入。函数从 MongoDB 的 16 MiB BSON 文档上限扣除流 ID 和事件页所需的字段开销。超限时，`EventStore::append` 在写日志前返回可从 `StoreResult` 的错误中向下转型得到的 `MongoEventTooLarge`。调用方可用同一预期版本提交较小事件。写回模式也会在入队和修改状态前检查这个上限。同一写者可继续提交较小的事件。旧队列中已存在的超限回执会保留，须在停止写者后备份队列、核对日志头和积压，再按业务规则迁移该流。快照仍受 MongoDB 的文档上限约束。
 

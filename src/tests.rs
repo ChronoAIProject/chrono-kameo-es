@@ -508,6 +508,42 @@ async fn durable_idle_does_not_prune_past_its_confirmed_revision() -> StoreResul
 }
 
 #[tokio::test]
+#[ignore = "requires TEST_MONGODB_URI"]
+async fn unbound_events_cannot_publish_before_provider_recovery() -> StoreResult<()> {
+    let client = mongodb::Client::with_uri_str(std::env::var("TEST_MONGODB_URI")?).await?;
+    let db = client.database(&format!("test_orphan_{}", ObjectId::new()));
+    let journal = Journal::mongo(&db, "raw")?;
+    let view = projection::MongoProjection(db.collection("view"));
+    // A raw append can leave a log with no provider binding.
+    assert!(journal.0.events.append(0, "7").await?);
+    let select = |value: &Counter| serde_json::json!({"count":value.0});
+    let result = journal.project::<Counter>(&view, "raw", select).await;
+    assert!(result
+        .unwrap_err()
+        .to_string()
+        .contains("unbound nonempty stream"));
+    assert_eq!(view.0.count_documents(doc! {}).await?, 0);
+    assert_eq!(
+        db.collection::<mongodb::bson::Document>("stateSnapshots")
+            .count_documents(doc! {})
+            .await?,
+        0
+    );
+
+    let (current, _) = journal.restore::<Counter>().await?;
+    assert_eq!((current.revision, current.state.0), (1, 7));
+    assert_eq!(
+        journal
+            .project_at_least::<Counter>(&view, "raw", 1, select)
+            .await?,
+        1
+    );
+    assert_eq!(view.0.count_documents(doc! {"count": 7}).await?, 1);
+    db.drop().await?;
+    Ok(())
+}
+
+#[tokio::test]
 #[ignore = "requires TEST_MONGODB_URI and TEST_REDIS_URL"]
 async fn first_writers_exclusively_bind_even_before_an_event_exists() -> StoreResult<()> {
     let client = mongodb::Client::with_uri_str(std::env::var("TEST_MONGODB_URI")?).await?;
@@ -551,6 +587,13 @@ async fn first_writers_exclusively_bind_even_before_an_event_exists() -> StoreRe
         .await
         .is_err());
     assert_eq!(view.0.count_documents(doc! {}).await?, 0);
+    let mut conn = ::redis::Client::open(settings["REDIS_URL"].as_str())?
+        .get_multiplexed_async_connection()
+        .await?;
+    ::redis::cmd("DEL")
+        .arg(format!("chrono:events:v1:{}:race", db.name()))
+        .query_async::<()>(&mut conn)
+        .await?;
     db.drop().await?;
     Ok(())
 }

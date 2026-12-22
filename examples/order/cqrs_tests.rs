@@ -75,6 +75,17 @@ async fn empty_projection_leaves_provider_choice_to_the_writer() -> StoreResult<
             }
         );
     }
+    let mut conn = redis::Client::open(redis["REDIS_URL"].as_str())?
+        .get_multiplexed_async_connection()
+        .await?;
+    redis::cmd("DEL")
+        .arg(format!(
+            "chrono:events:v1:{}:{}",
+            db.name(),
+            order_stream("one")
+        ))
+        .query_async::<()>(&mut conn)
+        .await?;
     db.drop().await?;
     Ok(())
 }

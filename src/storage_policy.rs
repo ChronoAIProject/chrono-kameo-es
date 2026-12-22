@@ -580,6 +580,17 @@ pub(crate) fn valid_minimum(minimum: i64) -> bool {
     minimum >= 0
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    ensures result.is_ok() == (head == 0)
+))]
+pub(crate) fn check_unbound_head(head: i64) -> Result<(), &'static str> {
+    if head == 0 {
+        Ok(())
+    } else {
+        Err("unbound nonempty stream: confirm the original provider and restore before projecting")
+    }
+}
+
 pub(crate) enum ProjectionAction {
     Behind,
     Empty,

@@ -62,11 +62,19 @@ impl MongoStateStore {
 
 #[async_trait]
 impl StateStore for MongoStateStore {
-    // verus-boundary 2a7ad1e6a1c9d2b59d699efb1b17c941151b4d5e162563374de4b49dca9a2f68 Query by stream ID alone so a mismatched binding reaches the shared decoder.
+    // verus-boundary f11c05d1817155cc39675f433ab4c8735e38dc2b5eee255c189f1ff8dba66cf2 Return only the snapshot for a caller that does not publish a projection.
     async fn load(&self) -> StoreResult<Option<Record>> {
+        match self.load_for_projection().await? {
+            ProjectionSource::Unbound => Ok(None),
+            ProjectionSource::Bound(snapshot) => Ok(snapshot),
+        }
+    }
+
+    // verus-boundary 60b5bd0a0f4220b1c14f1d7994a6fcd245d4ba7c6f4670336548b783f1d159b9 Query by stream ID alone so a mismatched binding reaches the shared decoder.
+    async fn load_for_projection(&self) -> StoreResult<ProjectionSource> {
         match self.snapshots.find_one(doc! {"_id": &self.stream}).await? {
-            Some(snapshot) => self.decode(snapshot),
-            None => Ok(None),
+            Some(snapshot) => self.decode(snapshot).map(ProjectionSource::Bound),
+            None => Ok(ProjectionSource::Unbound),
         }
     }
 
