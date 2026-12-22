@@ -111,7 +111,7 @@ pub(crate) fn resolve_storage(
     match scenario {
         StorageScenario::Fixed => return match (mode, event, state, queue) {
             (None, None, None, None) => Ok(None),
-            _ => Err("fixed storage takes no ORDER_WRITE_MODE, EVENT_STORE_PROVIDER, STATE_STORE_PROVIDER or WRITE_QUEUE_PROVIDER"),
+            _ => Err("fixed storage takes no write mode, EVENT_STORE_PROVIDER, STATE_STORE_PROVIDER or WRITE_QUEUE_PROVIDER"),
         },
         StorageScenario::Write if selected == "memory" => return match (event, state, queue) {
             (None, None, None) => Ok(Some(WriteMode::Memory)),
@@ -131,13 +131,13 @@ pub(crate) fn resolve_storage(
     if let StorageScenario::Journal = scenario {
         return match (mode, queue) {
             (None, None) => Ok(None),
-            _ => Err("journal reads take no ORDER_WRITE_MODE or WRITE_QUEUE_PROVIDER"),
+            _ => Err("journal reads take no write mode or WRITE_QUEUE_PROVIDER"),
         };
     }
     if selected == "durable" {
         return match queue {
             None => Ok(Some(WriteMode::Durable)),
-            Some(_) => Err("WRITE_QUEUE_PROVIDER requires ORDER_WRITE_MODE=write_behind"),
+            Some(_) => Err("WRITE_QUEUE_PROVIDER requires write_behind mode"),
         };
     }
     if selected == "write_behind" {
@@ -150,7 +150,7 @@ pub(crate) fn resolve_storage(
             None => Err("WRITE_QUEUE_PROVIDER must be memory, redis or kafka"),
         };
     }
-    Err("ORDER_WRITE_MODE must be memory, durable or write_behind")
+    Err("write mode must be memory, durable or write_behind")
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(limit =>

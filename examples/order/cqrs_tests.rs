@@ -37,6 +37,50 @@ async fn commit_without_notice(db: &Database, id: &str) -> StoreResult<Journal> 
 
 #[tokio::test]
 #[ignore = "requires TEST_MONGODB_URI and TEST_REDIS_URL"]
+async fn empty_projection_leaves_provider_choice_to_the_writer() -> StoreResult<()> {
+    let client = Client::with_uri_str(std::env::var("TEST_MONGODB_URI")?).await?;
+    let db = client.database(&format!("test_unbound_{}", ObjectId::new()));
+    let view = order_projection(&db).await?;
+    let mongo = HashMap::new();
+    let redis = HashMap::from([
+        ("EVENT_STORE_PROVIDER".into(), "redis".into()),
+        ("REDIS_URL".into(), std::env::var("TEST_REDIS_URL")?),
+    ]);
+    for (id, reader, writer) in [("one", &mongo, &redis), ("two", &redis, &mongo)] {
+        let initial = order_journal(&db, id, reader)?;
+        assert_eq!(project_order(&initial, &view, id).await?, 0);
+        let error = initial
+            .project_at_least::<Order>(&view, id, 1, summary)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("behind requested revision"));
+        assert_eq!(get(&db, id, 0).await?, QueryResult::Missing);
+        let binding = order_bindings(&db)
+            .find_one(doc! {"_id": order_stream(id)})
+            .await?;
+        let chosen = order_journal(&db, id, writer)?;
+        let shipment = ship_and_flush(Entity::open(chosen.clone(), false)).await;
+        assert!(
+            binding.is_none(),
+            "unexpected {binding:?}, first ship returned {shipment:?}"
+        );
+        assert_eq!(shipment?, 1);
+        assert!(project_order(&initial, &view, id).await.is_err());
+        assert_eq!(project_order(&chosen, &view, id).await?, 1);
+        assert_eq!(
+            get(&db, id, 1).await?,
+            QueryResult::Ready {
+                revision: 1,
+                value: Summary { shipped: true },
+            }
+        );
+    }
+    db.drop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_MONGODB_URI and TEST_REDIS_URL"]
 async fn cqrs_old_notice_and_recovery_cannot_reverse_a_live_projection() -> StoreResult<()> {
     let client = Client::with_uri_str(std::env::var("TEST_MONGODB_URI")?).await?;
     let db = client.database(&format!("test_projection_race_{}", ObjectId::new()));
@@ -512,6 +556,7 @@ async fn cqrs_measures_bounded_catchup_and_current_round() -> StoreResult<()> {
         .await?;
         let elapsed = start.elapsed();
         let [reads, bindings, writes] = counts.each_ref().map(|counter| counter.load(Relaxed));
+        assert_eq!(bindings, 0, "projection must not claim the journal");
         assert_eq!(
             (total, batches, repaired, writes),
             (32, 4, missing, missing)

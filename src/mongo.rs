@@ -45,12 +45,33 @@ impl MongoStateStore {
     fn identity(&self) -> Document {
         doc! {"_id": &self.stream, "eventStore": &self.event_kind}
     }
+
+    // verus-boundary 46f7069a430ff12e85006f01069fcdc8171a6160da922273871954c722f091f2 Validate BSON metadata with snapshot_has_payload before decoding a saved record.
+    fn decode(&self, snapshot: Document) -> StoreResult<Option<Record>> {
+        if storage_policy::snapshot_has_payload(
+            snapshot.get_str("eventStore")?,
+            &self.event_kind,
+            snapshot.get_i64("revision")?,
+        )? {
+            Ok(Some(bson::deserialize_from_document(snapshot)?))
+        } else {
+            Ok(None)
+        }
+    }
 }
 
 #[async_trait]
 impl StateStore for MongoStateStore {
-    // verus-boundary f3ea927e4ceb574e76d9c51e1ad91fd79beecdf6d18893162a77f9e760416978 Performs the MongoDB binding upsert and decodes the snapshot after bound_to_store.
+    // verus-boundary 2a7ad1e6a1c9d2b59d699efb1b17c941151b4d5e162563374de4b49dca9a2f68 Query by stream ID alone so a mismatched binding reaches the shared decoder.
     async fn load(&self) -> StoreResult<Option<Record>> {
+        match self.snapshots.find_one(doc! {"_id": &self.stream}).await? {
+            Some(snapshot) => self.decode(snapshot),
+            None => Ok(None),
+        }
+    }
+
+    // verus-boundary 60603a0adb2e34aaf6aced8bc217c427614a69d6a233efb39aa19c2c2f1b9fa7 Claim the MongoDB binding atomically and pass the returned row to the shared decoder.
+    async fn load_for_write(&self) -> StoreResult<Option<Record>> {
         // Bind the choice before the first claim, including concurrent cold starts.
         // The unique _id selects one binding even if replicas choose different stores.
         let snapshot = self
@@ -63,13 +84,7 @@ impl StateStore for MongoStateStore {
             .return_document(mongodb::options::ReturnDocument::After)
             .await?
             .ok_or("missing snapshot binding")?;
-        if !storage_policy::bound_to_store(snapshot.get_str("eventStore")?, &self.event_kind) {
-            return Err("stream already bound to another event store".into());
-        }
-        if snapshot.get_i64("revision")? == 0 {
-            return Ok(None);
-        }
-        Ok(Some(bson::deserialize_from_document(snapshot)?))
+        self.decode(snapshot)
     }
 
     // verus-boundary 3b9f0c59a9f804d6392792ca2b83dcbdd5dc6180786b5b32298e779876c301cb Sends the guarded snapshot update and checks the driver match count.

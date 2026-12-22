@@ -76,7 +76,8 @@ impl Journal {
 
     /// Project the latest recoverable state only if it covers the requested revision.
     /// On error leave the notification unacknowledged. Zero allows an empty stream.
-    // verus-boundary 1e8acdbbb899a37c9bf1769ae52a3afbf9408ac423bf13b59721ef20630a32a1 Restores the stream and invokes the selector and projection store only for projection_action's Put outcome.
+    /// Snapshot reads validate existing provider bindings without creating one.
+    // verus-boundary 6b63a2aeefe3b9ddda650c0209b582a4d8429d3a44210f2a71f471564e9e97e2 Restores the stream and invokes the selector and projection store only for projection_action's Put outcome.
     pub async fn project_at_least<A: Aggregate>(
         &self,
         target: &dyn projection::ProjectionStore,
@@ -87,7 +88,8 @@ impl Journal {
         if !valid_minimum(min_revision) {
             return Err("negative projection revision".into());
         }
-        let (current, _) = self.restore::<A>().await?;
+        let snapshot = self.0.states.load().await?;
+        let (current, _) = self.restore_from::<A>(snapshot).await?;
         match projection_action(current.revision, min_revision) {
             ProjectionAction::Behind => {
                 return Err(format!(
@@ -108,6 +110,7 @@ impl Journal {
 
     /// Stage the fold before appending and update `current` only on confirmation.
     /// False means the caller must refresh its expected revision before trying again.
+    /// Obtain `current` from this journal's `restore` to claim the provider first.
     /// An append error may leave storage ahead of `current`. Restore before retrying.
     // verus-boundary 89a4fdc6430867607163e842c047760a9a34c0bc9bb0aef2cd60316af2634fd8 Maps the two journal failure phases into the public boxed error.
     pub async fn commit<A: Aggregate>(
@@ -163,19 +166,28 @@ impl Journal {
         ))
     }
 
+    /// Open for writing, claiming the event provider even on an empty stream.
     /// Return the recovered state and the revision of the snapshot used, or zero
     /// for an empty snapshot. Concurrent pruning can trigger a bounded reload.
-    // verus-boundary 1a1109aea24f2d48b94e5cb17afba94238aa569b30cd9c48e54f501165887a44 Awaits storage recovery and exposes the saved_revision of its snapshot.
+    // verus-boundary 96ea128b20300abb3ad13e34fe297e96e2c8d7312a4fd40cd48b27f28ddd9843 Awaits storage recovery and exposes the saved_revision of its snapshot.
     pub async fn restore<A: Aggregate>(&self) -> StoreResult<(Versioned<A>, i64)> {
-        let (current, snapshot) = self.restore_with_snapshot::<A>().await?;
+        let (current, snapshot) = self.restore_for_write::<A>().await?;
         Ok((current, command_policy::saved_revision(&snapshot)))
     }
 
-    // verus-boundary 8cd5578183f6c07d0b11da8de5d2322af2cd3b2a78a029e4c9772dc34991ee6b Loads and decodes snapshots using snapshot_reload and advances on replay gaps.
-    async fn restore_with_snapshot<A: Aggregate>(
+    // verus-boundary a708de35eab8ac31d5778a5e5cd72a6065d13576751fd33dc29dc54941fee601 Claim the provider before replay for writers and checkpoint maintenance.
+    async fn restore_for_write<A: Aggregate>(
         &self,
     ) -> StoreResult<(Versioned<A>, DurableSnapshot)> {
-        let mut snapshot = self.0.states.load().await?;
+        let snapshot = self.0.states.load_for_write().await?;
+        self.restore_from(snapshot).await
+    }
+
+    // verus-boundary 8d303d8835650ea41f3672adc00b0dc42bfefd683f1c8090700eebf295b8568a Decode snapshots and retry read-only loads on gaps using snapshot_reload and advances.
+    async fn restore_from<A: Aggregate>(
+        &self,
+        mut snapshot: Option<Record>,
+    ) -> StoreResult<(Versioned<A>, DurableSnapshot)> {
         let mut reloads = 0;
         loop {
             let previous = command_policy::loaded_snapshot(snapshot.as_ref().map(|s| s.revision));
@@ -265,13 +277,13 @@ impl Journal {
     }
 
     /// An owner can prune through its last confirmed command or queue receipt.
-    // verus-boundary 126e9c910d4b507df8d85cadd1f0f45ace92bd9cb5873cb33fce420ab0c40cc6 Connects snapshot storage and pruning through saved_snapshot, after_confirmation and plan_cleanup.
+    // verus-boundary d5aed5416e68580a7ad31559812d6cf523f014114f310cb8859cf85008fdba74 Connects snapshot storage and pruning through saved_snapshot, after_confirmation and plan_cleanup.
     pub(crate) async fn checkpoint_through<A: Aggregate>(
         &self,
         policy: CheckpointPolicy,
         confirmed: Option<i64>,
     ) -> StoreResult<(Checkpoint, bool)> {
-        let (current, previous) = self.restore_with_snapshot::<A>().await?;
+        let (current, previous) = self.restore_for_write::<A>().await?;
         let persist = async {
             if command_policy::advances(command_policy::saved_revision(&previous), current.revision)
             {

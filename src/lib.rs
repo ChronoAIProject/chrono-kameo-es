@@ -107,7 +107,16 @@ pub trait EventStore: Send + Sync {
 
 #[async_trait]
 pub trait StateStore: Send + Sync {
+    /// Read a snapshot without claiming an unbound stream. Reject an existing
+    /// binding to a different provider, even if no snapshot has been saved.
     async fn load(&self) -> StoreResult<Option<Record>>;
+    /// Claim the configured event store before restoring a writer or checkpointer.
+    /// Stores without a separate provider binding only need to implement `load`.
+    // verus-boundary 10314f147781e7f9f23f08c29c41d5af473708f08988653bf00f1cebb43ee0c6 Forward to the snapshot reader for stores without a provider binding.
+    async fn load_for_write(&self) -> StoreResult<Option<Record>> {
+        self.load().await
+    }
+
     /// Success confirms a durable snapshot at this revision or a newer one.
     async fn save(&self, snapshot: &Record) -> StoreResult<()>;
 }

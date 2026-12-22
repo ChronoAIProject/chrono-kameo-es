@@ -317,7 +317,7 @@ impl Request {
         self.execute_from(|key| std::env::var_os(key)).await
     }
 
-    // verus-boundary 57984baea450e3dac418f0b0e2dbe98b17eb5d28a39235722749ec2ca1eba0ed Decode selected order settings and dispatch after resolving the request.
+    // verus-boundary 664ac03c3d100a620f3e5597afc3245c8c193e1251b2811f72d02aba1631ea2d Decode selected order settings and dispatch after resolving the request.
     async fn execute_from(
         self,
         read: impl Fn(&str) -> Option<std::ffi::OsString>,
@@ -343,7 +343,12 @@ impl Request {
                 "WRITE_QUEUE_PROVIDER",
             ],
         )?;
-        let mode = storage_scenario(&self).resolve(&settings)?;
+        let selected = settings.remove("ORDER_WRITE_MODE");
+        let mode = storage_scenario(&self)
+            .resolve(selected.as_deref(), &settings)
+            .map_err(|error| {
+                format!("order storage (write mode from ORDER_WRITE_MODE): {error}")
+            })?;
         let redis_settings = || {
             let mut redis = HashMap::new();
             load(
@@ -478,6 +483,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn explicit_order_mode_is_not_ignored_on_read_or_fixed_paths() {
+        for request in [Request::Project("one".into()), Request::Consume] {
+            let err = request
+                .execute_from(|key| match key {
+                    "ORDER_WRITE_MODE" => Some("memory".into()),
+                    "EVENT_STORE_PROVIDER" | "STATE_STORE_PROVIDER" | "WRITE_QUEUE_PROVIDER" => {
+                        None
+                    }
+                    _ => panic!("read connection setting {key} before validation"),
+                })
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("ORDER_WRITE_MODE"));
+        }
+    }
+
+    #[tokio::test]
     async fn memory_ship_rejects_a_queue_before_accepting_the_order() {
         let settings: HashMap<String, String> = HashMap::from([
             ("ORDER_WRITE_MODE".into(), "memory".into()),
@@ -525,7 +547,6 @@ mod tests {
                         Some("other"),
                     ] {
                         let settings: HashMap<String, String> = [
-                            ("ORDER_WRITE_MODE", mode),
                             ("EVENT_STORE_PROVIDER", event),
                             ("STATE_STORE_PROVIDER", state),
                             ("WRITE_QUEUE_PROVIDER", queue),
@@ -554,21 +575,25 @@ mod tests {
                         };
                         let mut resolve = |request| {
                             let start = std::time::Instant::now();
-                            let result = storage_scenario(request).resolve(&settings);
+                            let result = storage_scenario(request).resolve(mode, &settings);
                             samples.push(start.elapsed().as_nanos());
                             accepted += usize::from(result.is_ok());
                             result
                         };
                         assert_eq!(resolve(&ship).ok(), expected.map(Some), "{settings:?}");
+                        let valid = mode.is_none() && journal && queue.is_none();
                         assert_eq!(
-                            resolve(&project).is_ok(),
-                            mode.is_none() && journal && queue.is_none(),
-                            "{settings:?}"
+                            resolve(&project).ok(),
+                            valid.then_some(None),
+                            "{mode:?} {settings:?}"
                         );
                         for request in &fixed {
                             assert_eq!(
-                                resolve(request).is_ok(),
-                                [mode, event, state, queue].iter().all(Option::is_none),
+                                resolve(request).ok(),
+                                [mode, event, state, queue]
+                                    .iter()
+                                    .all(Option::is_none)
+                                    .then_some(None),
                                 "{request:?} {settings:?}"
                             );
                         }
